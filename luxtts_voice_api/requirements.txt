@@ -1,0 +1,14 @@
+# LuxTTS-ONNX 语音克隆 Python 接口包 —— 依赖
+# 安装：  pip install -r requirements.txt
+
+numpy>=1.24
+onnxruntime-directml>=1.20      # GPU（DirectML）推理；不要同时装 onnxruntime 包
+soundfile>=0.12                 # 音频读写
+soxr>=0.3                       # 高质量重采样
+jieba>=0.42                     # 中文分词
+pypinyin>=0.50                  # 中文拼音音素
+cn2an>=0.5                      # 中文数字转写
+inflect>=7.0                    # 英文数字转写
+
+# 英文合成需要 espeak-ng 音素化（中文不需要）。该包不在 PyPI 主索引，用 k2-fsa 的 wheel 源：
+#   pip install piper_phonemize -f https://k2-fsa.github.io/icefall/piper_phonemize.html

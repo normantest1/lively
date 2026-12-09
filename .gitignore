@@ -12,6 +12,15 @@ run.bat
 test.json
 小说文本.json
 *.txt
+
+# LuxTTS-ONNX 模型权重（约 550MB，不纳入 git；由 luxtts_voice_api.zip 分发）
+luxtts_voice_api/models/*.onnx
+luxtts_voice_api/output/
+luxtts_voice_api/__pycache__/
+
+# 章节 RTF 实测产物
+benchmark_output/
+_rtf_test/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -207,3 +216,5 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+# �ַ�����ģ��Ȩ�أ�
+luxtts_voice_api.zip

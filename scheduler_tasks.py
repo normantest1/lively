@@ -12,13 +12,11 @@ from apscheduler.jobstores.memory import MemoryJobStore
 from bean.beans import Novel, ScheduledTask, WatchdogTask, get_db
 # from nanovllm_voxcpm import VoxCPM
 from parse_text import async_parse_text, parse_novel_data_bind_role_audio
-from generate_audio import load_role_audio, generate_chapter_audio
+from generate_audio import load_role_audio, generate_chapter_audio, create_luxtts_model, close_luxtts_model
 from logger import log as logger_log, log_error as logger_log_error
 from utils.config import load_config
 import asyncio
 import concurrent.futures
-
-from zipvoice.luxvoice import LuxTTS
 
 config_path = Path(__file__).resolve().parent / "config/lively_config.json"
 
@@ -1020,8 +1018,8 @@ async def execute_multithread_generate_task(job_id: str, novel_name: str, chapte
                     log_warning(f"📊 任务中断状态: 线程数={thread_count}, 总章节={total_count}, 已完成={completed}, 剩余={remaining_chapters}")
                     if log_callback:
                         await log_callback(f"[看门狗] 📊 任务中断状态: 线程数={thread_count}, 总章节={total_count}, 已完成={completed}, 剩余={remaining_chapters}\n")
-                    # 停止服务器
-                    await server_instance.stop()
+                    # 停止服务器（释放 DirectML 会话）
+                    close_luxtts_model(server_instance)
                     # 从配置读取等待时间
                     reload_wait = load_config(config_path, "watchdog_reload_wait_seconds") or 60
                     resume_wait = load_config(config_path, "watchdog_resume_wait_seconds") or 120
@@ -1030,20 +1028,11 @@ async def execute_multithread_generate_task(job_id: str, novel_name: str, chapte
                     if log_callback:
                         await log_callback(f"[看门狗] ⏳ 等待{reload_wait}秒后重新加载模型...\n")
                     await asyncio.sleep(reload_wait)
-                    log_info("🔄 重新加载VoxCPM模型...")
+                    log_info("🔄 重新加载LuxTTS-ONNX模型...")
                     if log_callback:
-                        await log_callback("[看门狗] 🔄 重新加载VoxCPM模型...\n")
+                        await log_callback("[看门狗] 🔄 重新加载LuxTTS-ONNX模型...\n")
                     # 重新加载模型
-                    server_instance = LuxTTS('./LuxTTS/', device='cuda')
-                    # server_instance = VoxCPM.from_pretrained(
-                    #     "./VoxCPM1.5/",
-                    #     max_num_batched_tokens=8192,
-                    #     max_num_seqs=16,
-                    #     max_model_len=4096,
-                    #     gpu_memory_utilization=0.95,
-                    #     enforce_eager=False,
-                    #     devices=[0]
-                    # )
+                    server_instance = await asyncio.to_thread(create_luxtts_model)
                     set_server_instance(server_instance)
                     # 等待resume_wait秒后恢复任务
                     log_info(f"⏳ 等待{resume_wait}秒后恢复任务...")
@@ -1406,10 +1395,10 @@ async def handle_high_rtf(log_callback=None):
 
         # 2. 停止 server
         if server_instance is not None:
-            log_info(f"🛑 停止 VoxCPM server...")
+            log_info(f"🛑 停止 LuxTTS-ONNX server...")
             if log_callback:
-                await log_callback(f"[RTF处理] 🛑 停止 VoxCPM server...\n")
-            await server_instance.stop()
+                await log_callback(f"[RTF处理] 🛑 停止 LuxTTS-ONNX server...\n")
+            close_luxtts_model(server_instance)
             log_info(f"✅ Server 已停止")
         else:
             log_warning(f"⚠️ server_instance 为 None，跳过停止")
@@ -1421,22 +1410,11 @@ async def handle_high_rtf(log_callback=None):
         await asyncio.sleep(reload_wait)
 
         # 4. 重新加载模型
-        log_info(f"🔄 重新加载 VoxCPM 模型...")
+        log_info(f"🔄 重新加载 LuxTTS-ONNX 模型...")
         if log_callback:
             await log_callback(f"[RTF处理] 🔄 重新加载模型...\n")
 
-        # from nanovllm_voxcpm import VoxCPM
-        #
-        # new_server = VoxCPM.from_pretrained(
-        #     "./VoxCPM1.5/",
-        #     max_num_batched_tokens=8192,
-        #     max_num_seqs=16,
-        #     max_model_len=4096,
-        #     gpu_memory_utilization=0.95,
-        #     enforce_eager=False,
-        #     devices=[0]
-        # )
-        new_server = LuxTTS('./LuxTTS/', device='cuda')
+        new_server = await asyncio.to_thread(create_luxtts_model)
 
         # 5. 更新全局 server 实例
         server_instance = new_server

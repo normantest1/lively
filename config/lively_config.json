@@ -11,7 +11,8 @@
     "watchdog_reload_wait_seconds": 60,
     "watchdog_resume_wait_seconds": 120,
     "watchdog_log_check_lines": 10,
-    "inference_steps": 6,
+    "inference_steps": 4,
     "speech_speed": 0.9,
+    "tts_device": "dml",
     "bind_audio_presence_rate": 0.05
 }

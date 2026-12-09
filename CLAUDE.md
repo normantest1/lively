@@ -3,7 +3,7 @@
 
 **Lively - 有声书生成系统**
 
-一个有声书生成系统，用户上传小说文本，系统通过 AI 分析提取角色对话，将角色绑定音频后使用 VoxCPM 模型生成语音片段，最终合成为完整有声书。
+一个有声书生成系统，用户上传小说文本，系统通过 AI 分析提取角色对话，将角色绑定音频后使用 LuxTTS-ONNX 模型（DirectML GPU）生成语音片段，最终合成为完整有声书。
 
 **Core Value:** 将小说文本自动转换为角色配音的有声书
 
@@ -11,7 +11,7 @@
 
 - **技术栈锁定**: Python 3.12 + FastAPI + Vue 3 — 不得更换
 - **数据库**: SQLite — 暂不迁移到其他数据库
-- **GPU 要求**: VoxCPM 需要 CUDA GPU — 部署环境必须满足
+- **GPU 要求**: LuxTTS-ONNX 走 DirectML — 需要支持 DX12 的显卡（AMD RX 9070 XT 已实测），不依赖 CUDA
 - **API 依赖**: 需要 MiniMax API Key — 必须配置
 <!-- GSD:project-end -->
 
@@ -23,7 +23,7 @@
 - JavaScript/TypeScript - Frontend admin panel
 - Vue 3 (Composition API) - Frontend UI framework
 ## Runtime
-- Python 3.12 with CUDA 12.8 (GPU acceleration for audio generation)
+- Python 3.12 + onnxruntime-directml 1.24 (GPU acceleration via DirectML, no CUDA/torch)
 - Node.js (for frontend build)
 - pip (Python dependencies)
 - npm (Node.js dependencies)
@@ -38,10 +38,10 @@
 - Axios 1.6.0 - HTTP client
 - Peewee 4.0.2 - Lightweight ORM
 - SQLite - Database engine (via Peewee)
-- torch 2.10.0+cu128 - PyTorch with CUDA
-- torchaudio 2.10.0+cu128 - Audio processing
-- nano-vllm-voxcpm 1.0.1 - VoxCPM model serving
-- transformers 5.3.0 - Hugging Face transformers
+- onnxruntime-directml 1.24 - ONNX Runtime with DirectML EP (AMD/NVIDIA/Intel GPU)
+- numpy 2.x - 数值计算
+- jieba / pypinyin / cn2an / inflect - 中文分词、拼音音素、数字转写
+- piper_phonemize 1.5 - 英文音素化（espeak-ng）
 - APScheduler 3.11.2 - AsyncIOScheduler for background jobs
 - pydub 0.25.1 - Audio manipulation
 - soundfile 0.13.1 - Audio file I/O
@@ -54,7 +54,7 @@
 - peewee 4.0.2 - Database ORM
 - anthropic 0.86.0 - Claude API client
 - pydub 0.25.1 - Audio processing
-- torch 2.10.0+cu128 - Deep learning framework
+- onnxruntime-directml 1.24 - ONNX Runtime (DirectML GPU)
 - uvicorn 0.42.0 - ASGI server
 - APScheduler 3.11.2 - Job scheduling
 - python-multipart 0.0.22 - File upload support
@@ -68,7 +68,7 @@
 ## Platform Requirements
 - Python 3.12+
 - Node.js 18+
-- CUDA-compatible GPU (for VoxCPM audio generation)
+- DX12-capable GPU (for LuxTTS-ONNX via DirectML; AMD RX 9070 XT 已实测)
 - Windows or Linux
 - FastAPI application served via Uvicorn
 - Static files served from `admin/dist/`
@@ -141,7 +141,7 @@
 - FastAPI REST API backend serving both data and static frontend files
 - SQLite database with Peewee ORM for persistence
 - AI-powered text analysis pipeline using Claude API (MiniMax)
-- VoxCPM local model for audio generation
+- LuxTTS-ONNX local model for audio generation (DirectML GPU)
 - APScheduler for async task scheduling
 - Vue 3 SPA frontend with Element Plus UI
 - WebSocket support for real-time log streaming
@@ -163,9 +163,13 @@
 - Used by: api.py, scheduler_tasks.py
 - Purpose: Audio generation and silence removal
 - Location: `D:/Projects/Python/lively/generate_audio.py`
-- Contains: VoxCPM integration, audio segment processing, role audio loading
-- Depends on: bean, utils.config, VoxCPM
+- Contains: LuxTTS-ONNX integration, audio segment processing, role audio loading
+- Depends on: bean, utils.config, luxtts_voice_api
 - Used by: api.py, scheduler_tasks.py
+- Purpose: LuxTTS-ONNX 语音克隆接口（纯 ONNX Runtime + DirectML）
+- Location: `luxtts_voice_api/luxtts_voice.py`
+- Contains: LuxTTSONNX（encode_voice / synthesize / synthesize_long / synthesize_to_file）
+- Used by: generate_audio.py
 - Purpose: Background task management with APScheduler
 - Location: `D:/Projects/Python/lively/scheduler_tasks.py`
 - Contains: Job management, task status tracking, cron scheduling

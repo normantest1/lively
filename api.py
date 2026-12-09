@@ -2,7 +2,6 @@
 import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
-from zipvoice.luxvoice import LuxTTS
 
 from starlette.middleware.cors import CORSMiddleware
 from bean.beans import RoleAudio, Role, Novel, get_db, NovelName
@@ -18,7 +17,13 @@ import datetime
 import json
 import asyncio
 
-from generate_audio import update_audio_role, load_role_audio, generate_chapter_audio
+from generate_audio import (
+    update_audio_role,
+    load_role_audio,
+    generate_chapter_audio,
+    create_luxtts_model,
+    close_luxtts_model,
+)
 from parse_text import async_parse_text, parse_novel_data_bind_role_audio
 from utils.common import split_novel_text_by_content_list
 from scheduler_tasks import (
@@ -334,20 +339,11 @@ async def lifespan(app: FastAPI):
     else:
         print("Database already connected")
         log("Database already connected")
-    # todo 音频模型
+    # todo 音频模型（LuxTTS-ONNX + DirectML，适配 AMD RX 9070 XT 等 DX12 显卡）
     if server == "":
         print("加载模型......")
         log("加载模型......")
-        server = LuxTTS('./LuxTTS/', device='cuda')
-        # server = AsyncVoxCPMServerPool = VoxCPM.from_pretrained(
-        #     "./VoxCPM1.5/",
-        #     max_num_batched_tokens=8192,
-        #     max_num_seqs=16,
-        #     max_model_len=4096,
-        #     gpu_memory_utilization=0.95,
-        #     enforce_eager=False,
-        #     devices=[0]
-        # )
+        server = await asyncio.to_thread(create_luxtts_model)
 
     set_server_instance(server)
     start_scheduler()
@@ -369,7 +365,7 @@ async def lifespan(app: FastAPI):
         log("Database closed")
     print("关闭模型......")
     log("关闭模型......")
-    # await server.stop()
+    close_luxtts_model(server)
 
     log("="*80)
     log("服务器关闭")
@@ -2422,7 +2418,7 @@ async def get_tts_status():
     """返回TTS模型状态"""
     return {
         "loaded": server != "",
-        "model_name": "VoxCPM1.5",
+        "model_name": "LuxTTS-ONNX (DirectML)",
         "status": "loaded" if server != "" else "stopped"
     }
 @app.post("/api/tts/load")
@@ -2434,27 +2430,7 @@ async def load_tts_model():
             return {"success": True, "message": "模型已在运行", "status": "loaded"}
         try:
             # 运行阻塞模型加载在独立线程中，避免阻塞事件循环
-            # server = await asyncio.to_thread(
-            #     VoxCPM.from_pretrained,
-            #     "./VoxCPM1.5/",
-            #     max_num_batched_tokens=8192,
-            #     max_num_seqs=16,
-            #     max_model_len=4096,
-            #     gpu_memory_utilization=0.95,
-            #     enforce_eager=False,
-            #     devices=[0]
-            # )
-            server = LuxTTS('./LuxTTS/', device='cuda')
-
-            # server = AsyncVoxCPMServerPool = VoxCPM.from_pretrained(
-            #     "./VoxCPM1.5/",
-            #     max_num_batched_tokens=8192,
-            #     max_num_seqs=16,
-            #     max_model_len=4096,
-            #     gpu_memory_utilization=0.95,
-            #     enforce_eager=False,
-            #     devices=[0]
-            # )
+            server = await asyncio.to_thread(create_luxtts_model)
             set_server_instance(server)
             return {"success": True, "message": "模型加载完成", "status": "loaded"}
         except Exception as e:
@@ -2470,7 +2446,7 @@ async def stop_tts_model():
         if server == "":
             return {"success": True, "message": "模型已停止", "status": "stopped"}
         try:
-            # await server.stop()
+            close_luxtts_model(server)
             server = ""
             clear_server_instance()
             return {"success": True, "message": "模型已停止，GPU内存已释放", "status": "stopped"}
