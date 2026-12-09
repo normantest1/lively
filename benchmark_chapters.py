@@ -22,6 +22,9 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
+import soundfile as sf
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -84,6 +87,64 @@ def summarize_sentences(sentences):
                 "rtf": s["rtf"],
             }
             for s in slowest
+        ],
+    }
+
+
+def active_rms(wav, sr, frame_ms=20.0):
+    """有声帧 RMS（与 generate_audio.active_rms 口径一致）。"""
+    if wav is None or len(wav) == 0:
+        return 0.0
+    frame = max(1, int(sr * frame_ms / 1000))
+    n = len(wav) // frame
+    if n <= 0:
+        return float(np.sqrt(np.mean(np.square(wav))))
+    frame_rms = np.sqrt(np.mean(np.square(wav[: n * frame].reshape(n, frame)), axis=1))
+    threshold = max(1e-4, 0.05 * float(frame_rms.max()))
+    voiced = frame_rms[frame_rms >= threshold]
+    if len(voiced) == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(voiced))))
+
+
+def analyze_loudness(wav_path, sentences):
+    """按句子时长切分成品音频，统计音量一致性（用于确认“某几句小声”是否已修复）。"""
+    if not wav_path or not Path(wav_path).is_file():
+        return {}
+    data, sr = sf.read(wav_path, dtype="float32")
+    if len(data.shape) > 1:
+        data = np.mean(data, axis=1)
+    pos = 0
+    rows = []
+    for s in sentences:
+        n = int(round(float(s.get("audio_seconds") or 0) * sr))
+        seg = data[pos:pos + n]
+        pos += n
+        rows.append({"index": s["index"], "voice": s.get("bind_audio_name") or "旁白",
+                     "duration": s.get("audio_seconds"), "rms": active_rms(seg, sr)})
+    rms_values = [r["rms"] for r in rows if r["rms"] > 0]
+    if not rms_values:
+        return {}
+    median = float(np.median(rms_values))
+    per_voice = {}
+    for r in rows:
+        per_voice.setdefault(r["voice"], []).append(r["rms"])
+    quietest = sorted([r for r in rows if r["rms"] > 0], key=lambda r: r["rms"])[:5]
+    return {
+        "rms_median": round(median, 4),
+        "rms_min": round(min(rms_values), 4),
+        "rms_max": round(max(rms_values), 4),
+        "spread_db": round(20 * float(np.log10(max(rms_values) / max(min(rms_values), 1e-9))), 2),
+        "quiet_sentence_count": sum(1 for v in rms_values if v < median * 0.6),
+        "per_voice": {
+            k: {"sentences": len(v), "rms_mean": round(float(np.mean(v)), 4),
+                "relative_to_median": round(float(np.mean(v)) / median, 3)}
+            for k, v in sorted(per_voice.items(), key=lambda kv: -np.mean(kv[1]))
+        },
+        "quietest_sentences": [
+            {"index": r["index"], "voice": r["voice"], "duration": r["duration"],
+             "rms": round(r["rms"], 4)}
+            for r in quietest
         ],
     }
 
@@ -206,6 +267,7 @@ async def run(args):
             "output_wav": stats.get("output_path"),
             "output_exists": bool(stats.get("output_path")) and Path(stats["output_path"]).is_file(),
             "summary": summarize_sentences(sentences),
+            "loudness": analyze_loudness(stats.get("output_path"), sentences),
             "sentences": sentences,
         }
         chapter_reports.append(row)
@@ -312,6 +374,25 @@ def build_markdown(report):
             f"| {c['chapter_title']} | {s['count']} | {s['rtf_mean']} | {s['rtf_p10']} | {s['rtf_p50']} | "
             f"{s['rtf_p90']} | {s['rtf_max']} | {s['audio_seconds_mean']}s |"
         )
+    lines += ["", "## 音量一致性（有声帧 RMS）", "",
+              "| 章节 | 中位数 | 最小 | 最大 | 极差(dB) | 偏小声句数(<60%中位数) |",
+              "|---|---:|---:|---:|---:|---:|"]
+    for c in report["chapters"]:
+        l = c.get("loudness") or {}
+        if not l:
+            continue
+        lines.append(
+            f"| {c['chapter_title']} | {l['rms_median']} | {l['rms_min']} | {l['rms_max']} | "
+            f"{l['spread_db']} | {l['quiet_sentence_count']} |"
+        )
+    lines += ["", "| 章节 | 音色 | 句数 | 平均 RMS | 相对中位数 |", "|---|---|---:|---:|---:|"]
+    for c in report["chapters"]:
+        l = c.get("loudness") or {}
+        for voice, v in (l.get("per_voice") or {}).items():
+            lines.append(
+                f"| {c['chapter_title']} | {voice} | {v['sentences']} | {v['rms_mean']} | "
+                f"{v['relative_to_median']:.2f}x |"
+            )
     lines += ["", "## 每章最慢的 10 句", ""]
     for c in report["chapters"]:
         s = c.get("summary") or {}

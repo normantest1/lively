@@ -111,4 +111,6 @@ python benchmark_chapters.py --novel "沧元图" --chapters 3
 | `speech_speed` | 语速，`1.0` 与参考音频一致，`>1` 更快 |
 | `preload_role_count` | 启动时预加载多少个角色音色 |
 | `tts_device` | 推理设备，`dml`（DirectML GPU，默认）/ `cpu` |
+| `loudness_normalize` | 是否对每句话做响度归一化（默认 `true`，避免旁白/对白/长短句忽大忽小） |
+| `output_rms_target` | 响度归一化目标（“有声帧” RMS，默认 `0.1`，越小整体越轻） |
 | `rtf_threshold` | RTF 超过该阈值时触发看门狗重启模型 |

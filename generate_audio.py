@@ -37,8 +37,15 @@ LUXTTS_DEVICE = os.environ.get("LUXTTS_DEVICE", "dml")
 REF_AUDIO_DURATION = 20.0
 # 参考音频音量归一化目标
 REF_TARGET_RMS = 0.01
-# 合成输出音量归一化目标
+# 合成输出音量归一化目标（模型把参考音频的音量带到输出上，靠它做第一次对齐）
 SYNTH_TARGET_RMS = 0.1
+# 每句话输出后的响度归一化目标（“有声帧”的 RMS）：统一旁白/对白/长短句的实际音量
+SYNTH_OUTPUT_RMS = 0.10
+# 归一化后的峰值上限，避免削波
+SYNTH_PEAK_LIMIT = 0.98
+# 归一化增益的上下限，避免把气声/杂音放得过大、或把正常句压得过小
+SYNTH_GAIN_MIN = 0.5
+SYNTH_GAIN_MAX = 2.5
 # ONNX Runtime 的 DirectML 会话在多线程下并发推理不安全，这里统一串行化
 TTS_INFER_LOCK = threading.RLock()
 
@@ -127,12 +134,54 @@ def encode_role_voice(lux_tts, role_audio: RoleAudio, duration: float = REF_AUDI
         )
 
 
+def active_rms(wav: np.ndarray, sr: int = 24000, frame_ms: float = 20.0) -> float:
+    """计算“有声部分”的 RMS：先按帧算能量，丢掉静音帧，避免停顿把平均值拉低。"""
+    if wav is None or len(wav) == 0:
+        return 0.0
+    frame = max(1, int(sr * frame_ms / 1000))
+    n = len(wav) // frame
+    if n <= 0:
+        return float(np.sqrt(np.mean(np.square(wav))))
+    frame_rms = np.sqrt(np.mean(np.square(wav[: n * frame].reshape(n, frame)), axis=1))
+    threshold = max(1e-4, 0.05 * float(frame_rms.max()))
+    voiced = frame_rms[frame_rms >= threshold]
+    if len(voiced) == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(voiced))))
+
+
+def normalize_speech_loudness(wav: np.ndarray, sr: int = 24000,
+                              target_rms: float = SYNTH_OUTPUT_RMS,
+                              peak_limit: float = SYNTH_PEAK_LIMIT,
+                              gain_min: float = SYNTH_GAIN_MIN,
+                              gain_max: float = SYNTH_GAIN_MAX) -> np.ndarray:
+    """把一句话的响度归一到统一目标，并做峰值限制。
+
+    为什么需要：LuxTTS-ONNX 每句话的输出电平会随文本长短/内容浮动，
+    参考音频音量也会被带到输出上（模型只在参考音量 < target_rms 时按比例衰减）。
+    直接拼接会出现“同一本书里某几句明显小声”，这里按“有声帧 RMS”统一到同一响度。
+    """
+    if wav is None or len(wav) == 0:
+        return wav
+    wav = np.asarray(wav, dtype=np.float32).reshape(-1)
+    rms = active_rms(wav, sr)
+    if rms <= 1e-6:
+        return wav
+    gain = float(np.clip(target_rms / rms, gain_min, gain_max))
+    out = wav * gain
+    peak = float(np.max(np.abs(out))) if len(out) else 0.0
+    if peak > peak_limit and peak > 0:
+        out = out * (peak_limit / peak)
+    return out.astype(np.float32)
+
+
 def synthesize_speech(lux_tts, text: str, voice: Dict, num_steps: int, t_shift: float = 0.9,
                       speed: float = 1.0, guidance_scale: float = 3.0,
                       target_rms: float = SYNTH_TARGET_RMS) -> np.ndarray:
     """调用 LuxTTS-ONNX 合成一句话，返回 24kHz float32 单声道波形。
 
     DirectML 会话并发推理不安全，这里用全局锁串行化。
+    合成后按“有声帧 RMS”统一响度（可在 config 里用 loudness_normalize / output_rms_target 调整）。
     """
     if not text or not str(text).strip():
         return np.zeros(0, dtype=np.float32)
@@ -146,7 +195,14 @@ def synthesize_speech(lux_tts, text: str, voice: Dict, num_steps: int, t_shift: 
             speed=speed,
             target_rms=target_rms,
         )
-    return np.asarray(wav, dtype=np.float32).reshape(-1)
+    wav = np.asarray(wav, dtype=np.float32).reshape(-1)
+    normalize_enabled = load_config(config_path, "loudness_normalize")
+    if normalize_enabled is None:
+        normalize_enabled = True
+    if normalize_enabled:
+        output_rms = load_config(config_path, "output_rms_target") or SYNTH_OUTPUT_RMS
+        wav = normalize_speech_loudness(wav, int(getattr(lux_tts, "out_sr", 24000)), float(output_rms))
+    return wav
 
 def remove_silence_from_audio(
     input_path: str,
