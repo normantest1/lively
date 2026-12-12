@@ -27,7 +27,6 @@
               </template>
             </el-upload>
             <el-button type="primary" @click="handleUploadBatch">上传文件</el-button>
-            <el-button type="info" @click="handleShowLog">解析状态</el-button>
             <el-button type="warning" @click="handleBatchAnalyze">批量解析</el-button>
             <el-button type="success" @click="handleBatchGenerate">批量生成</el-button>
             <el-button type="primary" @click="handleShowChapterStats">小说章节对应</el-button>
@@ -103,24 +102,6 @@
           共 {{ pagination.total }} 条
         </div>
       </div>
-
-      <!-- 执行状态显示区域 -->
-      <el-card v-if="showLogArea" class="log-card" style="margin-top: 20px;">
-        <template #header>
-          <div class="card-header">
-            <span>执行状态</span>
-            <el-button type="danger" size="small" @click="showLogArea = false">关闭</el-button>
-          </div>
-        </template>
-        <el-input
-          v-model="logContent"
-          type="textarea"
-          :rows="10"
-          readonly
-          placeholder="等待执行..."
-          style="font-family: monospace; font-size: 12px;"
-        />
-      </el-card>
     </el-card>
 
     <el-dialog
@@ -202,8 +183,14 @@
       title="批量生成小说"
       width="600px"
     >
-      <el-form :model="generateForm" label-width="120px">
-        <el-form-item label="选择小说" required>
+      <el-form :model="generateForm" label-width="140px">
+        <el-form-item label="按导入顺序批量生成">
+          <el-switch v-model="generateForm.generate_all" @change="handleGenerateAllChange" />
+          <div style="color: #909399; font-size: 12px; line-height: 1.5; margin-top: 4px; width: 100%;">
+            勾选后按创建时间升序生成所有 current_state=2 的小说章节，每次生成数量由"章节数"决定
+          </div>
+        </el-form-item>
+        <el-form-item label="选择小说" required v-if="!generateForm.generate_all">
           <el-select
             v-model="generateForm.novel_name"
             placeholder="请选择小说"
@@ -223,9 +210,13 @@
           <el-input-number
             v-model="generateForm.thread_count"
             :min="1"
-            :max="1"
-            :disabled="true"
+            :max="32"
             style="width: 100%"
+          />
+          <GpuResourceEstimate
+            :thread-count="generateForm.thread_count"
+            :chapter-count="generateForm.chapter_count"
+            :gpu-info="gpuInfo"
           />
         </el-form-item>
         <el-form-item label="章节数" required>
@@ -239,9 +230,16 @@
             type="text"
             style="margin-left: 10px;"
             @click="handleSetMaxChapter"
+            :disabled="!generateForm.max_chapter_count"
           >
-            最大: {{ generateForm.max_chapter_count || '—' }}
+            最大: {{ generateForm.max_chapter_count ?? '—' }}
           </el-button>
+        </el-form-item>
+        <el-form-item label="完成后自动关机">
+          <el-switch v-model="generateForm.auto_shutdown" />
+          <div style="color: #909399; font-size: 12px; line-height: 1.5; margin-top: 4px; width: 100%;">
+            开启后，本次批量生成任务完成时将自动触发系统关机（预留60秒缓冲）
+          </div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -269,8 +267,14 @@
       title="批量解析小说"
       width="600px"
     >
-      <el-form :model="batchForm" label-width="120px">
-        <el-form-item label="选择小说" required>
+      <el-form :model="batchForm" label-width="140px">
+        <el-form-item label="按导入顺序全部解析">
+          <el-switch v-model="batchForm.parse_all" @change="handleBatchParseAllChange" />
+          <div style="color: #909399; font-size: 12px; line-height: 1.5; margin-top: 4px; width: 100%;">
+            勾选后按创建时间升序解析所有 current_state=1 的小说章节，每次解析数量由"章节数"决定
+          </div>
+        </el-form-item>
+        <el-form-item label="选择小说" required v-if="!batchForm.parse_all">
           <el-select
             v-model="batchForm.novel_name"
             placeholder="请选择小说"
@@ -293,7 +297,6 @@
           <el-input-number
             v-model="batchForm.thread_count"
             :min="1"
-            :max="20"
             style="width: 100%"
           />
         </el-form-item>
@@ -310,8 +313,14 @@
             @click="handleSetMaxBatchChapter"
             :disabled="!batchForm.max_chapter_count"
           >
-            最大: {{ batchForm.max_chapter_count || '—' }}
+            最大: {{ batchForm.max_chapter_count ?? '—' }}
           </el-button>
+        </el-form-item>
+        <el-form-item label="完成后自动关机">
+          <el-switch v-model="batchForm.auto_shutdown" />
+          <div style="color: #909399; font-size: 12px; line-height: 1.5; margin-top: 4px; width: 100%;">
+            开启后，本次批量解析任务完成时将自动触发系统关机（预留60秒缓冲）
+          </div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -454,9 +463,10 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, nextTick } from 'vue'
+import { ref, reactive, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '@/api'
+import GpuResourceEstimate from '@/components/GpuResourceEstimate.vue'
 
 const loading = ref(false)
 const tableData = ref([])
@@ -467,9 +477,6 @@ const uploadRef = ref(null)
 const fileList = ref([])
 const batchDialogVisible = ref(false)
 const novelNamesList = ref([])
-const showLogArea = ref(false)
-const logContent = ref('')
-let websocket = null
 
 const selectedRows = ref([])
 const batchStateDialogVisible = ref(false)
@@ -493,21 +500,26 @@ const stateDialogVisible = ref(false)
 const stateMessage = ref('')
 
 const generateDialogVisible = ref(false)
+const gpuInfo = ref(null)
 const generateForm = reactive({
   novel_name: '',
   chapter_count: 1,
   thread_count: 1,
-  max_chapter_count: null
+  max_chapter_count: null,
+  generate_all: false,
+  auto_shutdown: false
 })
 
 const chapterStatsDialogVisible = ref(false)
 const chapterStatsData = ref([])
 
 const batchForm = reactive({
+  parse_all: false,
   novel_name: '',
   thread_count: 1,
   chapter_count: 1,
-  max_chapter_count: null
+  max_chapter_count: null,
+  auto_shutdown: false
 })
 
 const availableBatchAnalyzeNovels = ref([])
@@ -811,7 +823,6 @@ const handleUploadBatch = async () => {
 onMounted(() => {
   loadData()
   loadNovelNames()
-  connectWebSocket()
 })
 
 const loadNovelNames = async () => {
@@ -823,84 +834,30 @@ const loadNovelNames = async () => {
   }
 }
 
-const connectWebSocket = () => {
-  // 如果已存在连接，先关闭
-  if (websocket && websocket.readyState === WebSocket.OPEN) {
-    console.log('WebSocket已连接')
-    return
-  }
-
-  try {
-    websocket = new WebSocket('ws://localhost:6888/ws/logs')
-
-    websocket.onopen = () => {
-      console.log('WebSocket连接已建立')
-      // 连接成功，发送心跳
-      startHeartbeat()
-    }
-
-    websocket.onmessage = (event) => {
-      // 忽略心跳消息
-      if (event.data === '[HEARTBEAT]\n' || event.data === 'heartbeat_ack' || event.data === 'pong') {
-        return
-      }
-
-      // 添加日志内容
-      logContent.value += event.data
-      nextTick(() => {
-        const textarea = document.querySelector('.log-card textarea')
-        if (textarea) {
-          textarea.scrollTop = textarea.scrollHeight
-        }
-      })
-    }
-
-    websocket.onerror = (error) => {
-      console.error('WebSocket错误:', error)
-    }
-
-    websocket.onclose = () => {
-      console.log('WebSocket连接已关闭')
-      stopHeartbeat()
-      // 5秒后尝试重连
-      setTimeout(() => {
-        if (showLogArea.value) {
-          connectWebSocket()
-        }
-      }, 5000)
-    }
-  } catch (error) {
-    console.error('WebSocket连接失败:', error)
-  }
-}
-
-// 心跳定时器
-let heartbeatTimer = null
-
-const startHeartbeat = () => {
-  stopHeartbeat()
-  // 每20秒发送一次心跳
-  heartbeatTimer = setInterval(() => {
-    if (websocket && websocket.readyState === WebSocket.OPEN) {
-      websocket.send('heartbeat')
-    }
-  }, 20000)
-}
-
-const stopHeartbeat = () => {
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer)
-    heartbeatTimer = null
-  }
-}
-
 const handleBatchAnalyze = async () => {
   // 加载有待解析章节的小说列表
   await loadAvailableBatchAnalyzeNovels()
+  batchForm.parse_all = false
   batchForm.novel_name = ''
   batchForm.chapter_count = 1
   batchForm.max_chapter_count = null
+  batchForm.auto_shutdown = false
   batchDialogVisible.value = true
+}
+
+const handleBatchParseAllChange = async (parseAll) => {
+  if (parseAll) {
+    try {
+      const pendingCount = await api.getPendingParseCount()
+      batchForm.max_chapter_count = pendingCount
+      batchForm.chapter_count = 1
+    } catch (error) {
+      console.error('获取全部待解析章节数失败:', error)
+      batchForm.max_chapter_count = null
+    }
+  } else {
+    await handleBatchNovelNameChange(batchForm.novel_name)
+  }
 }
 
 const loadAvailableBatchAnalyzeNovels = async () => {
@@ -945,32 +902,32 @@ const handleSetMaxBatchChapter = () => {
 }
 
 const handleBatchSubmit = async () => {
-  if (!batchForm.novel_name) {
-    ElMessage.warning('请选择小说')
+  if (!batchForm.parse_all && !batchForm.novel_name) {
+    ElMessage.warning('请选择小说或开启按导入顺序全部解析')
+    return
+  }
+  if (batchForm.max_chapter_count === 0) {
+    ElMessage.warning('当前没有待解析的章节')
     return
   }
 
   try {
     batchDialogVisible.value = false
 
-    await api.batchAnalyzeNovel(
-      batchForm.novel_name,
+    const res = await api.batchAnalyzeNovel(
+      batchForm.parse_all ? '' : batchForm.novel_name,
       batchForm.thread_count,
-      batchForm.chapter_count
+      batchForm.chapter_count,
+      batchForm.parse_all,
+      batchForm.auto_shutdown
     )
 
     ElMessage.success('批量解析任务已提交')
+    if (res?.shutdown_triggered || batchForm.auto_shutdown) {
+      window.dispatchEvent(new CustomEvent('check-shutdown-status'))
+    }
   } catch (error) {
     console.error('批量解析失败:', error)
-  }
-}
-
-const handleShowLog = () => {
-  showLogArea.value = !showLogArea.value
-  if (showLogArea.value) {
-    nextTick(() => {
-      connectWebSocket()
-    })
   }
 }
 
@@ -990,15 +947,45 @@ const handleClearState = () => {
   stateMessage.value = ''
 }
 
+const loadGpuInfo = async () => {
+  try {
+    gpuInfo.value = await api.getTtsGpuInfo()
+  } catch (error) {
+    console.error('获取GPU资源信息失败:', error)
+  }
+}
+
 const handleBatchGenerate = () => {
+  generateForm.generate_all = false
   generateForm.novel_name = ''
   generateForm.chapter_count = 1
   generateForm.max_chapter_count = null
+  generateForm.auto_shutdown = false
   generateDialogVisible.value = true
+  loadGpuInfo()
+}
+
+const handleGenerateAllChange = async (generateAll) => {
+  if (generateAll) {
+    try {
+      const maxCount = await api.getMaxChapterCount()
+      generateForm.max_chapter_count = maxCount
+      generateForm.chapter_count = 1
+    } catch (error) {
+      console.error('获取全部待生成章节数失败:', error)
+      generateForm.max_chapter_count = null
+    }
+  } else {
+    await handleNovelNameChange(generateForm.novel_name)
+  }
 }
 
 const handleNovelNameChange = async (novelName) => {
-  if (!novelName) return
+  if (!novelName) {
+    generateForm.max_chapter_count = null
+    generateForm.chapter_count = 1
+    return
+  }
 
   try {
     const maxCount = await api.getMaxChapterCount(novelName)
@@ -1032,8 +1019,13 @@ const handleShowChapterStats = async () => {
 }
 
 const handleGenerateSubmit = async () => {
-  if (!generateForm.novel_name) {
-    ElMessage.warning('请选择小说')
+  if (!generateForm.generate_all && !generateForm.novel_name) {
+    ElMessage.warning('请选择小说或开启按导入顺序批量生成')
+    return
+  }
+
+  if (generateForm.max_chapter_count === 0) {
+    ElMessage.warning('当前没有待生成的章节')
     return
   }
 
@@ -1049,18 +1041,19 @@ const handleGenerateSubmit = async () => {
 
   try {
     generateDialogVisible.value = false
-    showLogArea.value = true
-    nextTick(() => {
-      connectWebSocket()
-    })
 
-    await api.batchGenerateNovel(
-      generateForm.novel_name,
+    const res = await api.batchGenerateNovel(
+      generateForm.generate_all ? '' : generateForm.novel_name,
       generateForm.chapter_count,
-      generateForm.thread_count
+      generateForm.thread_count,
+      generateForm.generate_all,
+      generateForm.auto_shutdown
     )
 
     ElMessage.success('批量生成任务已提交')
+    if (res?.shutdown_triggered || generateForm.auto_shutdown) {
+      window.dispatchEvent(new CustomEvent('check-shutdown-status'))
+    }
   } catch (error) {
     console.error('批量生成失败:', error)
   }

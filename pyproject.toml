@@ -31,5 +31,12 @@ dependencies = [
 # 英文合成需要 espeak-ng 音素化
 en = ["piper-phonemize>=1.3.0"]
 
+[dependency-groups]
+en = ["piper-phonemize>=1.3.0"]
+
+[tool.uv]
+default-groups = ["en"]
+find-links = ["https://k2-fsa.github.io/icefall/piper_phonemize.html"]
+
 [tool.ruff]
 line-length = 120

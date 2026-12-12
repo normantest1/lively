@@ -5,7 +5,11 @@ from pathlib import Path
 from peewee import fn
 
 from bean.beans import RoleAudio, Role
-from utils.config import load_config
+from utils.config import (
+    OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS,
+    load_config,
+    resolve_llm_connection,
+)
 from logger import log as logger_log, log_error
 config_path = Path(__file__).resolve().parent / "config/lively_config.json"
 ROOT_DIR = Path(__file__).resolve().parent
@@ -46,6 +50,49 @@ def clean_thinking_content(text: str) -> str:
     text = text.strip()
 
     return text
+
+
+def extract_json_object(raw_text: str) -> Dict:
+    """从模型响应文本中稳健提取并解析 JSON 对象，兼容 Markdown 代码块与前后说明文字。"""
+    if not raw_text or not str(raw_text).strip():
+        raise ValueError("模型返回为空")
+
+    cleaned = clean_thinking_content(str(raw_text)).lstrip("\ufeff").strip()
+    if not cleaned:
+        raise ValueError("清理思考标签后模型返回为空")
+
+    candidates = [cleaned]
+    for block in re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE):
+        stripped = block.strip()
+        if stripped:
+            candidates.append(stripped)
+
+    last_err: Optional[Exception] = None
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except Exception as exc:
+            last_err = exc
+
+    # 回退：从首个 '{' 开始使用 raw_decode 解析完整 JSON 对象，忽略前后非 JSON 杂文
+    decoder = json.JSONDecoder()
+    search_from = 0
+    while True:
+        brace_idx = cleaned.find("{", search_from)
+        if brace_idx < 0:
+            break
+        try:
+            obj, _ = decoder.raw_decode(cleaned, brace_idx)
+            if isinstance(obj, dict):
+                return obj
+        except Exception as exc:
+            last_err = exc
+        search_from = brace_idx + 1
+
+    preview = cleaned[:200].replace("\n", " ")
+    raise ValueError(f"响应中未包含有效的 JSON 对象 (预览={preview!r}): {last_err}")
 
 # ============ 全局日志系统 ============
 # 线程安全的日志队列
@@ -139,23 +186,56 @@ class DynamicConcurrentProcessor:
     - 使用线程池处理流式请求
     """
 
+    validate_parse_json: bool = False
+
     def __init__(self, config: Config):
         self.config = config
 
-        # 初始化 OpenAI 客户端
-        self.client = openai.OpenAI(
-            api_key=config.get("api_key"),
-            base_url=config.get("base_url", "https://api.openai.com/v1")
+        # 解析连接配置（支持 OpenCode Go 自动路由与标准自定义 Base URL）
+        conn = resolve_llm_connection(
+            {
+                "is_opencode_go": config.get("is_opencode_go", False),
+                "api_key": config.get("api_key"),
+                "base_url": config.get("base_url", "https://api.openai.com/v1"),
+                "model_name": config.get("model_name"),
+            },
+            protocol="openai",
         )
+        client_kwargs = {
+            "api_key": conn["api_key"],
+            "base_url": conn["base_url"],
+        }
+        if conn["default_headers"]:
+            client_kwargs["default_headers"] = conn["default_headers"]
+
+        self.max_concurrent_requests = max(1, int(config.get("max_concurrent_requests", 5)))
+        self.timeout = int(config.get("timeout", 120))
+        self.max_retries = max(0, int(config.get("max_retries", 3)))
+
+        # 当并发线程数超过默认 HTTP 连接池上限时自动扩容连接池，避免高并发阻塞
+        if self.max_concurrent_requests > 800:
+            try:
+                import httpx2
+                client_kwargs["http_client"] = openai.DefaultHttpxClient(
+                    limits=httpx2.Limits(
+                        max_connections=self.max_concurrent_requests + 100,
+                        max_keepalive_connections=min(500, self.max_concurrent_requests),
+                    )
+                )
+            except Exception:
+                pass
+
+        # 初始化 OpenAI 客户端
+        self.client = openai.OpenAI(**client_kwargs)
 
         # 获取配置参数
-        self.model_name = config.get("model_name")
-        self.max_concurrent_requests = int(config.get("max_concurrent_requests", 5))
-        self.timeout = int(config.get("timeout", 120))
+        self.is_opencode_go = conn["is_opencode_go"]
+        self.base_url = conn["base_url"]
+        self.model_name = conn["model_name"]
 
-        # 创建线程池用于执行同步的流式请求
+        # 创建线程池用于执行同步的流式请求（按需惰性创建线程，无人工人数上限）
         self.thread_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=self.max_concurrent_requests * 2
+            max_workers=self.max_concurrent_requests
         )
 
         # 任务队列
@@ -196,75 +276,215 @@ class DynamicConcurrentProcessor:
             return True
         return False
 
-    async def send_request(self, task_id: int, text: str, db_id: int = None) -> Dict:
+    def _stream_once(self, text: str, model_name: str, reasoning_effort: Optional[str] = None) -> tuple[str, Optional[str]]:
+        """执行单次流式对话请求并返回 (清理后文本, finish_reason)。"""
+        req_kwargs = {
+            "model": model_name,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "你是一位小说信息识别请，请解析我发给你的规则和json文本，只需要将json结果返回给我即可，请注意，你只需要发送纯粹的json字符串即可，不需要md格式的，我需要配合程序解析",
+                },
+                {
+                    "role": "user",
+                    "content": text,
+                },
+            ],
+            "max_tokens": load_config(config_path, "max_token") or 80960,
+            "stream": True,
+        }
+        if reasoning_effort:
+            req_kwargs["reasoning_effort"] = reasoning_effort
+
+        response = self.client.chat.completions.create(**req_kwargs)
+        parts: List[str] = []
+        finish_reason: Optional[str] = None
+        for chunk in response:
+            if chunk.choices:
+                choice0 = chunk.choices[0]
+                if getattr(choice0, "finish_reason", None):
+                    finish_reason = choice0.finish_reason
+                delta = getattr(choice0, "delta", None)
+                if delta and getattr(delta, "content", None):
+                    parts.append(delta.content)
+        return clean_thinking_content("".join(parts)), finish_reason
+
+    @staticmethod
+    def _has_valid_parse_json(text_out: str) -> bool:
+        try:
+            obj = extract_json_object(text_out)
+            if not isinstance(obj, dict):
+                return False
+            role_list = obj.get("roleList")
+            sentence_list = obj.get("sentenceList")
+            if not isinstance(role_list, list) or not isinstance(sentence_list, list) or len(sentence_list) == 0:
+                return False
+            for role in role_list:
+                if not isinstance(role, dict):
+                    return False
+                if not str(role.get("roleName") or "").strip():
+                    return False
+                if role.get("count") is None:
+                    return False
+                int(role.get("count"))
+            for sent in sentence_list:
+                if not isinstance(sent, dict) or "number" not in sent:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    async def _sleep_with_cancel(self, seconds: float) -> bool:
+        """可被取消信号打断的退避等待；若期间取消则返回 True。"""
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while time.monotonic() < deadline:
+            if self.is_cancelled():
+                return True
+            await asyncio.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
+        return self.is_cancelled()
+
+    async def send_request(
+        self,
+        task_id: int,
+        text: str,
+        db_id: int = None,
+        max_retries: Optional[int] = None,
+    ) -> Dict:
         """
         发送单个请求到 OpenAI API
-        使用线程池执行流式请求，避免阻塞事件循环
+        使用线程池执行流式请求，避免阻塞事件循环；解析出错时最多自动重试3次。
         """
+        retry_limit = self.max_retries if max_retries is None else max(0, int(max_retries))
+        loop = asyncio.get_running_loop()
 
         def sync_stream_request():
             """同步的流式请求函数"""
-            full_response_text = ""
+            used_model = self.model_name
             try:
-                response = self.client.chat.completions.create(
-                    model=self.model_name,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": "你是一位小说信息识别请，请解析我发给你的规则和json文本，只需要将json结果返回给我即可，请注意，你只需要发送纯粹的json字符串即可，不需要md格式的，我需要配合程序解析"
-                        },
-                        {
-                            "role": "user",
-                            "content": text
-                        }
-                    ],
-                    max_tokens=load_config(config_path,"max_token") or 80960,
-                    stream=True
+                full_response_text, finish_reason = self._stream_once(text, used_model)
+            except Exception as primary_exc:
+                if not self.is_opencode_go:
+                    raise
+                log(
+                    f"⚠️ 章节 {db_id} 主模型 {used_model} 请求异常 ({primary_exc})，"
+                    f"自动尝试 OpenCode Go 备用模型..."
                 )
-                for chunk in response:
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        full_response_text += chunk.choices[0].delta.content
-                # 清理思考内容
-                full_response_text = clean_thinking_content(full_response_text)
-                return full_response_text
+                for fb_model in OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS:
+                    if fb_model == used_model:
+                        continue
+                    try:
+                        fb_text, fb_reason = self._stream_once(
+                            text, fb_model, reasoning_effort="low"
+                        )
+                        if self._has_valid_parse_json(fb_text):
+                            log(f"✅ 章节 {db_id} 备用模型 {fb_model} 重试解析成功")
+                            return fb_text, fb_model, fb_reason
+                    except Exception as fb_exc:
+                        log_error(f"备用模型 {fb_model} 重试章节 {db_id} 出错: {fb_exc}")
+                raise
+
+            # OpenCode Go 套餐下，若主模型因内容安全过滤拒绝（content_filter）或未返回有效 JSON，按序切换同套餐备用模型重试
+            if self.is_opencode_go and (
+                finish_reason == "content_filter" or not self._has_valid_parse_json(full_response_text)
+            ):
+                log(
+                    f"⚠️ 章节 {db_id} 主模型 {used_model} 返回异常 "
+                    f"(finish_reason={finish_reason}, len={len(full_response_text.strip())})，"
+                    f"自动尝试 OpenCode Go 备用模型..."
+                )
+                for fb_model in OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS:
+                    if fb_model == used_model:
+                        continue
+                    try:
+                        fb_text, fb_reason = self._stream_once(
+                            text, fb_model, reasoning_effort="low"
+                        )
+                        if self._has_valid_parse_json(fb_text):
+                            log(f"✅ 章节 {db_id} 备用模型 {fb_model} 重试解析成功")
+                            return fb_text, fb_model, fb_reason
+                        log_error(
+                            f"备用模型 {fb_model} 重试章节 {db_id} 仍未返回有效 JSON "
+                            f"(finish_reason={fb_reason}, preview={fb_text[:120]!r})"
+                        )
+                    except Exception as fb_exc:
+                        log_error(f"备用模型 {fb_model} 重试章节 {db_id} 出错: {fb_exc}")
+
+            if self.validate_parse_json and not self._has_valid_parse_json(full_response_text):
+                preview = str(full_response_text or "")[:160].replace("\n", " ")
+                raise ValueError(
+                    f"模型未返回有效解析 JSON (model={used_model}, finish_reason={finish_reason}, preview={preview!r})"
+                )
+
+            return full_response_text, used_model, finish_reason
+
+        last_error: Optional[Exception] = None
+        for attempt in range(retry_limit + 1):
+            if self.is_cancelled():
+                return {
+                    'task_id': task_id,
+                    'db_id': db_id,
+                    'status': 'error',
+                    'error': '任务已取消',
+                    'retries_used': attempt,
+                    'timestamp': time.time(),
+                }
+            try:
+                # 在线程池中执行同步请求
+                full_response_text, used_model, finish_reason = await loop.run_in_executor(
+                    self.thread_pool,
+                    sync_stream_request,
+                )
+
+                return {
+                    'task_id': task_id,
+                    'db_id': db_id,  # 添加数据库ID
+                    'status': 'success',
+                    'content': full_response_text,
+                    'retries_used': attempt,
+                    'raw_response': {
+                        'id': None,
+                        'model': used_model,
+                        'stop_reason': finish_reason,
+                        'finish_reason': finish_reason,
+                        'usage': {
+                            'input_tokens': None,
+                            'output_tokens': None,
+                        },
+                    },
+                    'timestamp': time.time(),
+                }
             except Exception as e:
-                raise e
+                last_error = e
+                log_error(
+                    f"send_request 发送请求失败 (task_id={task_id}, db_id={db_id}, "
+                    f"attempt={attempt + 1}/{retry_limit + 1}): {str(e)}"
+                )
+                if attempt < retry_limit and not self.is_cancelled():
+                    wait_seconds = min(2 ** attempt, 5)
+                    log(
+                        f"⚠️ 章节 {db_id} 解析出错，{wait_seconds}秒后进行第 {attempt + 1}/{retry_limit} 次重试: {e}"
+                    )
+                    if await self._sleep_with_cancel(wait_seconds):
+                        return {
+                            'task_id': task_id,
+                            'db_id': db_id,
+                            'status': 'error',
+                            'error': '任务已取消',
+                            'retries_used': attempt + 1,
+                            'timestamp': time.time(),
+                        }
+                    continue
+                traceback.print_exc()
 
-        try:
-            # 在线程池中执行同步请求
-            loop = asyncio.get_event_loop()
-            full_response_text = await loop.run_in_executor(
-                self.thread_pool,
-                sync_stream_request
-            )
-
-            return {
-                'task_id': task_id,
-                'db_id': db_id,  # 添加数据库ID
-                'status': 'success',
-                'content': full_response_text,
-                'raw_response': {
-                    'id': None,
-                    'model': self.model_name,
-                    'stop_reason': None,
-                    'usage': {
-                        'input_tokens': None,
-                        'output_tokens': None
-                    }
-                },
-                'timestamp': time.time()
-            }
-
-        except Exception as e:
-            log_error(f"send_request 发送请求失败 (task_id={task_id}, db_id={db_id}): {str(e)}")
-            traceback.print_exc()
-            return {
-                'task_id': task_id,
-                'db_id': db_id,  # 添加数据库ID
-                'status': 'error',
-                'error': str(e),
-                'timestamp': time.time()
-            }
+        log(f"❌ 章节 {db_id} 重试 {retry_limit} 次后仍解析失败: {last_error}")
+        return {
+            'task_id': task_id,
+            'db_id': db_id,  # 添加数据库ID
+            'status': 'error',
+            'error': str(last_error) if last_error else '未知解析错误',
+            'retries_used': retry_limit,
+            'timestamp': time.time(),
+        }
 
     async def worker(self, worker_id: int):
         """
@@ -391,9 +611,10 @@ class DynamicConcurrentProcessor:
                 'db_id': db_id
             })
 
-        # 2. 创建工作池（固定数量的worker）
+        # 2. 创建工作池（按实际待处理章节数与设定并发数的较小值启动，避免空转）
+        worker_count = min(self.max_concurrent_requests, len(texts_with_ids))
         self._workers = []
-        for i in range(self.max_concurrent_requests):
+        for i in range(worker_count):
             worker_task = asyncio.create_task(self.worker(i))
             self._workers.append(worker_task)
 
@@ -420,7 +641,7 @@ class DynamicConcurrentProcessor:
                     break
 
             # 发送结束信号给所有worker
-            for _ in range(self.max_concurrent_requests):
+            for _ in range(worker_count):
                 try:
                     self.task_queue.put_nowait(None)
                 except:
@@ -446,7 +667,7 @@ class DynamicConcurrentProcessor:
             return results
 
         # 5. 发送结束信号给所有worker
-        for _ in range(self.max_concurrent_requests):
+        for _ in range(worker_count):
             await self.task_queue.put(None)
 
         # 6. 等待所有worker结束
@@ -486,9 +707,25 @@ class DynamicConcurrentProcessorWithParser(DynamicConcurrentProcessor):
     - 支持自定义解析逻辑，解析函数接收 (result, db_id) 参数
     """
 
+    validate_parse_json: bool = True
+
     def __init__(self, config: Config, parser_func: Optional[Callable] = None):
         super().__init__(config)
         self.parser_func = parser_func
+        self._task_texts: Dict[int, str] = {}
+
+    @staticmethod
+    def _is_parse_failure(result: Dict) -> bool:
+        if result.get('parse_error'):
+            return True
+        parsed = result.get('parsed')
+        return isinstance(parsed, dict) and parsed.get('success') is False
+
+    async def _single_retry_request(self, task_id: int, task_text: str, db_id: int) -> Dict:
+        try:
+            return await self.send_request(task_id, task_text, db_id, max_retries=0)
+        except TypeError:
+            return await self.send_request(task_id, task_text, db_id)
 
     async def parse_result(self, result: Dict) -> Dict:
         """解析结果"""
@@ -496,7 +733,7 @@ class DynamicConcurrentProcessorWithParser(DynamicConcurrentProcessor):
             try:
                 # 在线程池中执行解析（避免阻塞事件循环）
                 # 传入 result 和 db_id
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 parsed = await loop.run_in_executor(
                     None,
                     self.parser_func,
@@ -511,14 +748,61 @@ class DynamicConcurrentProcessorWithParser(DynamicConcurrentProcessor):
         return result
 
     async def result_collector_with_parse(self, results: List[Dict]):
-        """带解析的结果收集器"""
+        """带解析的结果收集器（落地解析出错时按剩余次数自动重试）"""
         collected = 0
         total_expected = self.stats['total']
 
         while collected < total_expected:
             result = await self.result_queue.get()
-            # 解析结果
+            initial_worker_completed = (result.get('status') == 'success')
             result = await self.parse_result(result)
+            retries_used = int(result.get('retries_used', 0))
+
+            while (
+                initial_worker_completed
+                and ((result.get('status') != 'success') or self._is_parse_failure(result))
+                and retries_used < self.max_retries
+                and not self.is_cancelled()
+            ):
+                retries_used += 1
+                wait_seconds = min(2 ** (retries_used - 1), 5)
+                err_msg = (
+                    result.get('parse_error')
+                    or (result.get('parsed') or {}).get('error')
+                    or result.get('error')
+                    or '未知解析错误'
+                )
+                db_id = result.get('db_id')
+                task_id = result.get('task_id')
+                log(
+                    f"⚠️ 章节 {db_id} 数据解析失败（{wait_seconds}秒后进行第 {retries_used}/{self.max_retries} 次重试）: {err_msg}"
+                )
+                if await self._sleep_with_cancel(wait_seconds):
+                    break
+                task_text = self._task_texts.get(task_id)
+                if task_text is None:
+                    break
+                retry_res = await self._single_retry_request(task_id, task_text, db_id)
+                if retry_res.get('status') == 'success':
+                    retry_res = await self.parse_result(retry_res)
+                result = retry_res
+                result['retries_used'] = retries_used
+
+            if initial_worker_completed and (
+                (result.get('status') != 'success') or self._is_parse_failure(result)
+            ):
+                err_msg = (
+                    result.get('parse_error')
+                    or (result.get('parsed') or {}).get('error')
+                    or result.get('error')
+                    or '解析失败'
+                )
+                result['status'] = 'error'
+                result['error'] = err_msg
+                self.stats['completed'] = max(0, self.stats['completed'] - 1)
+                self.stats['failed'] += 1
+                log(f"❌ 章节 {result.get('db_id')} 经过 {retries_used} 次重试后仍解析失败: {err_msg}")
+
             results.append(result)
 
             collected += 1
@@ -527,6 +811,8 @@ class DynamicConcurrentProcessorWithParser(DynamicConcurrentProcessor):
     async def process(self, texts_with_ids: List[tuple], on_progress: Optional[Callable] = None) -> List[Dict]:
         """重写process方法，使用带解析的结果收集器"""
         # 初始化
+        self._cancel_requested = False
+        self._task_texts = {i: text for i, (text, _) in enumerate(texts_with_ids)}
         self.stats = {
             'total': len(texts_with_ids),
             'completed': 0,
@@ -552,9 +838,10 @@ class DynamicConcurrentProcessorWithParser(DynamicConcurrentProcessor):
                 'db_id': db_id
             })
 
-        # 2. 创建工作池
+        # 2. 创建工作池（按实际待处理章节数与设定并发数的较小值启动，避免空转）
+        worker_count = min(self.max_concurrent_requests, len(texts_with_ids))
         workers = []
-        for i in range(self.max_concurrent_requests):
+        for i in range(worker_count):
             worker_task = asyncio.create_task(self.worker(i))
             workers.append(worker_task)
 
@@ -566,7 +853,7 @@ class DynamicConcurrentProcessorWithParser(DynamicConcurrentProcessor):
         await self.task_queue.join()
 
         # 5. 发送结束信号
-        for _ in range(self.max_concurrent_requests):
+        for _ in range(worker_count):
             await self.task_queue.put(None)
 
         # 6. 等待所有worker结束
@@ -618,11 +905,13 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
     actual_thread_count = thread_count if thread_count else 10
 
     config.config_data = {
-        "api_key": load_config(config_path,"api_key"),
-        "base_url": load_config(config_path,"base_url"),
-        "model_name": load_config(config_path,"model_name"),
+        "is_opencode_go": bool(load_config(config_path, "is_opencode_go")),
+        "api_key": load_config(config_path, "api_key"),
+        "base_url": load_config(config_path, "base_url"),
+        "model_name": load_config(config_path, "model_name"),
         "max_concurrent_requests": actual_thread_count,  # 使用传入的线程数
     }
+    resolved_conn = resolve_llm_connection(config.config_data, protocol="openai")
 
     # 使用传入的参数或默认值
     actual_chapter_count = chapter_count if chapter_count else 30
@@ -634,7 +923,9 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
         log(f"开始按导入顺序批量解析")
     log(f"最大章节数: {actual_chapter_count}")
     log(f"并发数: {actual_thread_count}")
-    log(f"模型: {config.config_data['model_name']}")
+    if resolved_conn["is_opencode_go"]:
+        log(f"接口模式: OpenCode Go ({resolved_conn['base_url']})")
+    log(f"模型: {resolved_conn['model_name']}")
     log(f"{'=' * 60}\n")
 
     # 准备数据：创建 (text, db_id) 的列表
@@ -650,7 +941,7 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
         # 按导入顺序查询所有current_state=1的章节
         novel_list = Novel.select().where(
             Novel.current_state == 1
-        ).order_by(Novel.create_time.asc()).limit(actual_chapter_count)
+        ).order_by(Novel.create_time.asc(), Novel.id.asc()).limit(actual_chapter_count)
 
     log(f"找到 {len(novel_list)} 个待处理的章节")
 
@@ -666,24 +957,35 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
     def custom_parser(result, db_id):
         """自定义解析函数，可以访问数据库ID"""
         content = result.get('content')
+        raw_meta = result.get('raw_response') or {}
+        finish_reason = raw_meta.get('finish_reason')
+        used_model = raw_meta.get('model') or resolved_conn['model_name']
 
         try:
             get_db().begin()
             # 根据 db_id 查询对应的数据库记录
             novel = Novel.get_by_id(db_id)
 
-            # 解析JSON内容
-            # 清理可能的markdown标记
-            content = content.strip()
-            if content.startswith('```json'):
-                content = content[7:]
-            if content.endswith('```'):
-                content = content[:-3]
-            # print("*"*90)
-            # print("解析的内容：")
-            # print(content)
-            # print("*" * 90)
-            parse_text_json = json.loads(content)
+            try:
+                parse_text_json = extract_json_object(content)
+            except Exception as json_exc:
+                preview = str(content or "")[:240].replace("\n", " ")
+                hint = (
+                    "；当前模型触发内容安全过滤，建议更换为 glm-5.3 / minimax-m3.1-flash 等模型"
+                    if finish_reason == "content_filter"
+                    else ""
+                )
+                detail = (
+                    f"模型未返回有效 JSON (model={used_model}, finish_reason={finish_reason}, "
+                    f"preview={preview!r}{hint}): {json_exc}"
+                )
+                log_error(f"章节 {db_id} JSON 解析失败: {detail}")
+                raise ValueError(detail) from json_exc
+
+            if not isinstance(parse_text_json, dict) or "roleList" not in parse_text_json or "sentenceList" not in parse_text_json:
+                raise ValueError(
+                    f"模型返回 JSON 缺少 roleList/sentenceList 字段 (model={used_model}, keys={list(parse_text_json.keys()) if isinstance(parse_text_json, dict) else type(parse_text_json)})"
+                )
                 # 查询最大章节次数
             role_chapter_max = Role.select().where(
                 Role.novel_name == novel.novel_name
@@ -708,29 +1010,31 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
                 if gender != "男":
                     gender = "女"
                 # 如果角色信息不存在，则添加新的角色信息
+                role_count_val = int(role.get("count") or 0)
                 if not old_role:
                     temp_role = Role.create(
                         role_name=role["roleName"],
                         novel_name=novel.novel_name,
-                        role_count=role.get("count"),
+                        role_count=role_count_val,
                         gender=gender,
                         is_bind=False,
                         bind_audio_name="",
                         chapter_count=role_chapter_max_count + 1,
-                        presence_rate = role.get("count") / 1
+                        presence_rate=role_count_val / 1
                     )
                     log(f"添加新角色: {role['roleName']}, 章节次数: {temp_role.chapter_count}")
                 else:
                     # 如果角色存在，则更新角色信息
-                    presence_rate = (old_role.role_count + role.get("count"))/(role_chapter_max_count + 1)
-                    old_role.role_count = old_role.role_count + role.get("count")
+                    presence_rate = (old_role.role_count + role_count_val) / (role_chapter_max_count + 1)
+                    old_role.role_count = old_role.role_count + role_count_val
                     old_role.chapter_count = role_chapter_max_count + 1
                     old_role.save()
                     log(f"更新角色: {role['roleName']}, 新出现次数: {old_role.role_count}")
 
             # 更新角色章节数最大值
-            role_chapter_max.chapter_count = role_chapter_max_count + 1
-            role_chapter_max.save()
+            if role_chapter_max is not None:
+                role_chapter_max.chapter_count = role_chapter_max_count + 1
+                role_chapter_max.save()
             #更新角色具体的出场率
             role_list = Role.select().where(Role.novel_name == novel.novel_name)
             for new_role in role_list:
@@ -801,7 +1105,12 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
             log(f"解析任务被取消（检测到取消信号）")
             if log_callback_global:
                 await log_callback_global("解析任务被取消\n")
-            return
+            return {
+                "total": len(texts_with_ids),
+                "success_count": 0,
+                "fail_count": 0,
+                "cancelled": True,
+            }
 
         # 处理文本（传入 (text, db_id) 列表）
         try:
@@ -818,7 +1127,12 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
             log(f"解析任务在执行后被取消")
             if log_callback_global:
                 await log_callback_global("解析任务被取消\n")
-            return
+            return {
+                "total": len(texts_with_ids),
+                "success_count": sum(1 for r in results_with_parse if r.get('status') == 'success'),
+                "fail_count": sum(1 for r in results_with_parse if r.get('status') != 'success'),
+                "cancelled": True,
+            }
     except Exception as e:
         log_error(f"async_parse_text 解析过程中出错 (novel_name={novel_name}, chapter_count={chapter_count}): {str(e)}")
         traceback.print_exc()
@@ -858,6 +1172,13 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
         await log_task
     except asyncio.CancelledError:
         pass
+
+    return {
+        "total": len(texts_with_ids),
+        "success_count": sum(1 for r in results_with_parse if r.get('status') == 'success'),
+        "fail_count": sum(1 for r in results_with_parse if r.get('status') != 'success'),
+        "cancelled": False,
+    }
 
 def parse_novel_data_bind_role_audio(text_json,parse_text_json,novel_name):
     """

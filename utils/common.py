@@ -150,16 +150,28 @@ def model_parse(prompt):
     import utils.config as config
     from logger import log as logger_log
 
-    client = anthropic.Anthropic(
-        api_key=config.load_config(config_path,"api_key"),
-        base_url=config.load_config(config_path,"base_url")
+    conn = config.resolve_llm_connection(
+        {
+            "is_opencode_go": bool(config.load_config(config_path, "is_opencode_go")),
+            "api_key": config.load_config(config_path, "api_key"),
+            "base_url": config.load_config(config_path, "base_url"),
+            "model_name": config.load_config(config_path, "model_name"),
+        },
+        protocol="anthropic",
     )
-    max_tokens = config.load_config(config_path,"max_tokens")
+    client_kwargs = {
+        "api_key": conn["api_key"],
+        "base_url": conn["base_url"],
+    }
+    if conn["default_headers"]:
+        client_kwargs["default_headers"] = conn["default_headers"]
+    client = anthropic.Anthropic(**client_kwargs)
+    max_tokens = config.load_config(config_path, "max_tokens")
     if max_tokens == "":
         max_tokens = 8192
     full_response_text = ""
     with client.messages.stream(
-            model=config.load_config(config_path,"model_name"),
+            model=conn["model_name"],
             max_tokens=max_tokens,
             messages=[
                 {"role": "user", "content": prompt}
@@ -351,17 +363,24 @@ def split_novel_text2(novel_path):
         get_db().rollback()
 
 
+NOVEL_TITLE_PATTERNS = [
+    r'^[　]{0,20}[\s]*[第][0-9〇零一二两三四五六七八九十百千万]+[卷章集回节日]\s*.{0,20}$',
+    r'^[　]{0,20}[\s]*[0-9〇零一二两三四五六七八九十百千万]+[卷章集回节日]\s*.{0,20}$',
+    r'^[　]{0,20}[\s]*[0-9]+[、]\s*.{0,20}$',
+    r'^[　]{0,20}[\s]*[0-9]+\s+.{0,20}$',
+    # 新增规则（保留上方原有规则不变）：支持“第X部 第Y集 [卷/集名] 第Z章 [标题]”（含偶发省略“章”字的“第一”）及多级“第X集/卷 ... 第Z章 ...”标题
+    r'^[　]{0,20}[\s]*[第][0-9零一二两三四五六七八九十百千万]+[部篇](?:\s*[第][0-9零一二两三四五六七八九十百千万]+[卷集回节][^\r\n，。！？、“”」：；…]{0,25})?\s+[第][0-9零一二两三四五六七八九十百千万]+(?:[卷章集回节](?:\s+[^\r\n，。！？、“”」：；…]{1,25})?)?\s*\r?$',
+    r'^[　]{0,20}[\s]*[第][0-9零一二两三四五六七八九十百千万]+[集卷](?:\s+[^\r\n，。！？、“”」：；…]{1,20})?\s+[第][0-9零一二两三四五六七八九十百千万]+[章节](?:\s+[^\r\n，。！？、“”」：；…]{1,25})?\s*\r?$',
+    # 新增规则：支持独立成行的楔子/后记/序章/尾声
+    r'^[　]{0,20}[\s]*(?:楔子|后记|序章|尾声)\s*\r?$',
+]
+
+
 def split_novel_text_by_content_list(novel_content_list,novel_name):
     if len(novel_content_list) == 0:
         return False
 
-    TITLE_PATTERNS = [
-        r'^[　]{0,20}[\s]*[第][0-9零一二两三四五六七八九十百千万]+[卷章集回]\s*.{0,20}$',
-        r'^[　]{0,20}[\s]*[0-9零一二两三四五六七八九十百千万]+[卷章集回]\s*.{0,20}$',
-        r'^[　]{0,20}[\s]*[0-9]+[、]\s*.{0,20}$',
-        r'^[　]{0,20}[\s]*[0-9]+\s+.{0,20}$',
-    ]
-    section_re = re.compile("|".join(TITLE_PATTERNS), re.MULTILINE)
+    section_re = re.compile("|".join(NOVEL_TITLE_PATTERNS), re.MULTILINE)
     input_novel_text_list = novel_content_list
 
     temp_max_section_text_list = []
@@ -376,7 +395,7 @@ def split_novel_text_by_content_list(novel_content_list,novel_name):
     for (index, line) in enumerate(input_novel_text_list):
         if re.match(section_re, line):
             # line = re.sub(r'\s+', ' ', line)
-            chapter_name = re.sub('(~+|\\*+|\\,+|\\?+|\\，+|\\?+)', '_', line)
+            chapter_name = re.sub('(~+|\\*+|\\,+|\\?+|\\，+|\\?+)', '_', line.rstrip('\r\n'))
             if len(chapter_text_list) == 0:
                 chapter_text_list.append(chapter_name)
             else:
@@ -461,13 +480,7 @@ def split_novel_text_by_content_list_test(novel_content_list):
     if len(novel_content_list) == 0:
         return False
 
-    TITLE_PATTERNS = [
-        r'^[　]{0,20}[\s]*[第][0-9零一二两三四五六七八九十百千万]+[卷章集回]\s*.{0,20}$',
-        r'^[　]{0,20}[\s]*[0-9零一二两三四五六七八九十百千万]+[卷章集回]\s*.{0,20}$',
-        r'^[　]{0,20}[\s]*[0-9]+[、]\s*.{0,20}$',
-        r'^[　]{0,20}[\s]*[0-9]+\s+.{0,20}$',
-    ]
-    section_re = re.compile("|".join(TITLE_PATTERNS), re.MULTILINE)
+    section_re = re.compile("|".join(NOVEL_TITLE_PATTERNS), re.MULTILINE)
     input_novel_text_list = novel_content_list
 
     temp_max_section_text_list = []
@@ -483,7 +496,7 @@ def split_novel_text_by_content_list_test(novel_content_list):
         if re.match(section_re, line):
 
             # line = re.sub(r'\s+', ' ', line)
-            chapter_name = re.sub('(~+|\\*+|\\,+|\\?+|\\，+|\\?+)', '_', line)
+            chapter_name = re.sub('(~+|\\*+|\\,+|\\?+|\\，+|\\?+)', '_', line.rstrip('\r\n'))
             print(f"匹配到章节名：{chapter_name}")
             if len(chapter_text_list) == 0:
                 chapter_text_list.append(chapter_name)

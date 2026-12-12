@@ -12,8 +12,10 @@ const apiClient = axios.create({
 apiClient.interceptors.response.use(
   response => response,
   error => {
-    const message = error.response?.data?.detail || error.message || '请求失败'
-    ElMessage.error(message)
+    if (!error.config?.silent) {
+      const message = error.response?.data?.detail || error.message || '请求失败'
+      ElMessage.error(message)
+    }
     return Promise.reject(error)
   }
 )
@@ -55,36 +57,40 @@ export default {
   getNovelNamesList() {
     return apiClient.get('/novel/names').then(res => res.data)
   },
-  batchAnalyzeNovel(novelName, threadCount, chapterCount) {
-    return apiClient.post('/novels/batch-analyze', null, {
-      params: {
-        novel_name: novelName,
-        thread_count: threadCount,
-        chapter_count: chapterCount
-      }
-    }).then(res => res.data)
+  batchAnalyzeNovel(novelName, threadCount, chapterCount, parseAll = false, autoShutdown = false) {
+    const params = {
+      thread_count: threadCount,
+      chapter_count: chapterCount,
+      parse_all: parseAll,
+      auto_shutdown: Boolean(autoShutdown)
+    }
+    if (!parseAll && novelName) {
+      params.novel_name = novelName
+    }
+    return apiClient.post('/novels/batch-analyze', null, { params }).then(res => res.data)
   },
   getNovelState(id) {
     return apiClient.get(`/novels/${id}/state`).then(res => res.data)
   },
   getMaxChapterCount(novelName) {
-    return apiClient.get('/novel/max-chapter-count', {
-      params: { novel_name: novelName }
-    }).then(res => res.data)
+    const params = novelName ? { novel_name: novelName } : {}
+    return apiClient.get('/novel/max-chapter-count', { params }).then(res => res.data)
   },
   getPendingParseCount(novelName) {
-    return apiClient.get('/novel/pending-parse-count', {
-      params: { novel_name: novelName }
-    }).then(res => res.data)
+    const params = novelName ? { novel_name: novelName } : {}
+    return apiClient.get('/novel/pending-parse-count', { params }).then(res => res.data)
   },
-  batchGenerateNovel(novelName, chapterCount, threadCount = 2) {
-    return apiClient.post('/novels/batch-generate', null, {
-      params: {
-        novel_name: novelName,
-        chapter_count: chapterCount,
-        thread_count: threadCount
-      }
-    }).then(res => res.data)
+  batchGenerateNovel(novelName, chapterCount, threadCount = 2, generateAll = false, autoShutdown = false) {
+    const params = {
+      chapter_count: chapterCount,
+      thread_count: threadCount,
+      generate_all: Boolean(generateAll),
+      auto_shutdown: Boolean(autoShutdown)
+    }
+    if (!generateAll && novelName) {
+      params.novel_name = novelName
+    }
+    return apiClient.post('/novels/batch-generate', null, { params }).then(res => res.data)
   },
   
   getNovelChapterStats() {
@@ -227,22 +233,38 @@ export default {
     return apiClient.delete('/scheduled-tasks/logs').then(res => res.data)
   },
   getMaxChapters(novelName, currentState) {
-    return apiClient.get('/novel/max-chapters', {
-      params: {
-        novel_name: novelName,
-        current_state: currentState
-      }
-    }).then(res => res.data)
+    const params = { current_state: currentState }
+    if (novelName) {
+      params.novel_name = novelName
+    }
+    return apiClient.get('/novel/max-chapters', { params }).then(res => res.data)
   },
 
   // TTS Model APIs
   getTtsStatus() {
     return apiClient.get('/tts/status').then(res => res.data)
   },
+  getTtsGpuInfo(params = {}) {
+    return apiClient.get('/tts/gpu-info', { params }).then(res => res.data)
+  },
   loadTtsModel() {
     return apiClient.post('/tts/load').then(res => res.data)
   },
   stopTtsModel() {
     return apiClient.post('/tts/stop').then(res => res.data)
+  },
+
+  // System Shutdown APIs
+  getSystemShutdownStatus() {
+    return apiClient.get('/system/shutdown-status', {
+      timeout: 5000,
+      silent: true
+    }).then(res => res.data)
+  },
+  confirmSystemShutdown() {
+    return apiClient.post('/system/shutdown/confirm').then(res => res.data)
+  },
+  cancelSystemShutdown() {
+    return apiClient.post('/system/shutdown/cancel').then(res => res.data)
   }
 }

@@ -463,11 +463,43 @@ def _split_text_by_punct(text: str, max_chars: int) -> List[str]:
     return chunks or [text]
 
 
+def _piece_active_rms(wav: np.ndarray, sr: int, frame_ms: float = 20.0) -> float:
+    """计算分段语音的活跃帧 RMS（丢弃静音帧），用于长文本拼接前的片段电平对齐。"""
+    if len(wav) == 0:
+        return 0.0
+    frame = max(1, int(sr * frame_ms / 1000.0))
+    n = len(wav) // frame
+    if n <= 0:
+        return float(np.sqrt(np.mean(np.square(wav))))
+    frms = np.sqrt(np.mean(np.square(wav[:n * frame].reshape(n, frame)), axis=1))
+    nz = frms[frms > 1e-5]
+    if len(nz) == 0:
+        return 0.0
+    thr = max(1e-4, 0.04 * float(np.percentile(nz, 95)))
+    voiced = frms[frms >= thr]
+    return float(np.sqrt(np.mean(np.square(voiced)))) if len(voiced) else 0.0
+
+
 def _cross_fade_concat(pieces: Sequence[np.ndarray], sr: int, fade: float = 0.05) -> np.ndarray:
+    if not pieces:
+        return np.zeros(0, dtype=np.float32)
+    arrays = [np.asarray(p, dtype=np.float32).copy() for p in pieces]
+    if len(arrays) > 1:
+        rms_list = [_piece_active_rms(p, sr) for p in arrays]
+        valid = [r for r in rms_list if r > 1e-5]
+        if valid:
+            target = float(np.median(valid))
+            for idx, (arr, r) in enumerate(zip(arrays, rms_list)):
+                if r > 1e-5:
+                    gain = float(np.clip(target / r, 0.35, 3.0))
+                    scaled = arr * gain
+                    peak = float(np.max(np.abs(scaled))) if len(scaled) else 0.0
+                    if peak > 0.98:
+                        scaled = scaled * (0.98 / peak)
+                    arrays[idx] = scaled.astype(np.float32)
     n_fade = max(1, int(fade * sr))
-    out = np.asarray(pieces[0], dtype=np.float32).copy()
-    for nxt in pieces[1:]:
-        nxt = np.asarray(nxt, dtype=np.float32).copy()
+    out = arrays[0]
+    for nxt in arrays[1:]:
         k = min(n_fade, len(out), len(nxt))
         if k <= 1:
             out = np.concatenate([out, nxt])

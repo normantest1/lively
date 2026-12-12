@@ -1,3 +1,4 @@
+luxtts_voice_api.zip
 LuxTTS/
 temp/
 __pycache_/_
@@ -216,5 +217,7 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
-# �ַ�����ģ��Ȩ�أ�
-luxtts_voice_api.zip
+
+# 保留已构建的前端静态产物，避免新克隆环境启动 api.py 时缺少 admin/dist/assets 报错
+!admin/dist/
+!admin/dist/**

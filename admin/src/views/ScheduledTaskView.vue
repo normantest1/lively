@@ -11,7 +11,7 @@
         </div>
       </template>
 
-      <el-tabs v-model="activeTab" class="task-tabs">
+      <el-tabs v-model="activeTab" class="task-tabs" @tab-change="handleTabChange">
         <el-tab-pane label="定时批量解析" name="parse">
           <el-card class="task-card">
             <template #header>
@@ -83,9 +83,15 @@
                 <el-input-number
                   v-model="parseForm.thread_count"
                   :min="1"
-                  :max="32"
                   style="width: 300px"
                 />
+              </el-form-item>
+
+              <el-form-item label="完成后自动关机">
+                <el-switch v-model="parseForm.auto_shutdown" />
+                <span style="margin-left: 10px; color: #909399; font-size: 12px;">
+                  开启后，定时解析任务执行完成（处理了章节）后将自动关闭电脑（预留60秒缓冲）
+                </span>
               </el-form-item>
               
               <el-form-item>
@@ -119,7 +125,14 @@
                 </el-tooltip>
               </el-form-item>
 
-              <el-form-item label="小说名">
+              <el-form-item label="按导入顺序批量生成">
+                <el-switch v-model="watchdogForm.generate_all" @change="handleWatchdogGenerateAllChange" />
+                <span style="margin-left: 10px; color: #909399; font-size: 12px;">
+                  勾选后按创建时间升序生成所有current_state=2的小说章节，每次任务数量由"需要生成的章节"决定
+                </span>
+              </el-form-item>
+
+              <el-form-item label="小说名" v-if="!watchdogForm.generate_all">
                 <el-select
                   v-model="watchdogForm.novel_name"
                   filterable
@@ -147,7 +160,7 @@
                   type="primary"
                   style="margin-left: 10px"
                   @click="handleSetWatchdogMax"
-                  :disabled="!watchdogForm.novel_name"
+                  :disabled="(!watchdogForm.generate_all && !watchdogForm.novel_name) || !watchdogForm.max_chapters"
                 >
                   最大
                 </el-button>
@@ -163,6 +176,20 @@
                   :max="32"
                   style="width: 300px"
                 />
+                <div style="width: 100%; max-width: 520px;">
+                  <GpuResourceEstimate
+                    :thread-count="watchdogForm.thread_count"
+                    :chapter-count="watchdogForm.chapter_count"
+                    :gpu-info="gpuInfo"
+                  />
+                </div>
+              </el-form-item>
+
+              <el-form-item label="完成后自动关机">
+                <el-switch v-model="watchdogForm.auto_shutdown" />
+                <span style="margin-left: 10px; color: #909399; font-size: 12px;">
+                  开启后，本次音频生成任务全部完成后将自动关闭电脑（触发后自动重置开关，预留60秒缓冲）
+                </span>
               </el-form-item>
 
               <el-form-item>
@@ -211,9 +238,10 @@
         <el-descriptions-item label="任务ID">{{ taskDetail.job_id }}</el-descriptions-item>
         <el-descriptions-item label="任务类型">{{ taskDetail.job_type === 'parse' ? '解析任务' : '生成任务' }}</el-descriptions-item>
         <el-descriptions-item label="任务名称" :span="2">{{ taskDetail.name }}</el-descriptions-item>
-        <el-descriptions-item label="小说名称">{{ taskDetail.novel_name }}</el-descriptions-item>
+        <el-descriptions-item label="小说名称">{{ taskDetail.novel_name || '按导入顺序全部' }}</el-descriptions-item>
         <el-descriptions-item label="章节数量">{{ taskDetail.chapter_count }}</el-descriptions-item>
-        <el-descriptions-item label="线程数量" v-if="taskDetail.job_type === 'parse'">{{ taskDetail.thread_count }}</el-descriptions-item>
+        <el-descriptions-item label="线程数量" v-if="['parse', 'watchdog', 'multithread_generate'].includes(taskDetail.job_type)">{{ taskDetail.thread_count }}</el-descriptions-item>
+        <el-descriptions-item label="完成后自动关机">{{ taskDetail.auto_shutdown ? '开启' : '关闭' }}</el-descriptions-item>
         <el-descriptions-item label="Cron表达式" :span="2">{{ taskDetail.cron }}</el-descriptions-item>
         <el-descriptions-item label="触发器" :span="2">
           <code>{{ taskDetail.trigger }}</code>
@@ -266,11 +294,13 @@ import { ref, reactive, onMounted, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { QuestionFilled } from '@element-plus/icons-vue'
 import api from '@/api'
+import GpuResourceEstimate from '@/components/GpuResourceEstimate.vue'
 
 const activeTab = ref('parse')
 const loading = ref(false)
 const scheduledJobs = ref([])
 const novelNamesList = ref([])
+const gpuInfo = ref(null)
 const detailDialogVisible = ref(false)
 const logsDialogVisible = ref(false)
 const taskDetail = ref(null)
@@ -283,7 +313,8 @@ const parseForm = reactive({
   chapter_count: 10,
   thread_count: 4,
   max_chapters: 0,
-  parse_all: false
+  parse_all: false,
+  auto_shutdown: false
 })
 
 const watchdogForm = reactive({
@@ -291,7 +322,9 @@ const watchdogForm = reactive({
   novel_name: '',
   chapter_count: 1,
   thread_count: 1,
-  max_chapters: 0
+  max_chapters: 0,
+  generate_all: false,
+  auto_shutdown: false
 })
 
 const watchdogTaskStatus = reactive({
@@ -361,12 +394,33 @@ const loadWatchdogTaskStatus = async () => {
   }
 }
 
+const handleWatchdogGenerateAllChange = async (generateAll) => {
+  if (generateAll) {
+    try {
+      const response = await api.getMaxChapters('', 2)
+      watchdogForm.max_chapters = response.max_chapters
+      watchdogForm.chapter_count =
+        watchdogForm.max_chapters > 0
+          ? Math.min(Math.max(1, watchdogForm.chapter_count), watchdogForm.max_chapters)
+          : 1
+    } catch (error) {
+      console.error('获取全部待生成章节数失败:', error)
+      watchdogForm.max_chapters = 0
+    }
+  } else {
+    await handleWatchdogNovelChange()
+  }
+}
+
 const handleWatchdogNovelChange = async () => {
   if (watchdogForm.novel_name) {
     try {
       const response = await api.getMaxChapters(watchdogForm.novel_name, 2)
       watchdogForm.max_chapters = response.max_chapters
-      watchdogForm.chapter_count = Math.min(watchdogForm.chapter_count, watchdogForm.max_chapters)
+      watchdogForm.chapter_count =
+        watchdogForm.max_chapters > 0
+          ? Math.min(Math.max(1, watchdogForm.chapter_count), watchdogForm.max_chapters)
+          : 1
     } catch (error) {
       console.error('获取最大章节数失败:', error)
       watchdogForm.max_chapters = 0
@@ -388,18 +442,25 @@ const handleSetWatchdogTask = async () => {
     return
   }
 
-  if (!watchdogForm.novel_name) {
-    ElMessage.warning('请选择小说名')
+  if (!watchdogForm.generate_all && !watchdogForm.novel_name) {
+    ElMessage.warning('请选择小说名或开启按导入顺序批量生成')
+    return
+  }
+
+  if (!watchdogForm.chapter_count || watchdogForm.chapter_count < 1) {
+    ElMessage.warning('请填写需要生成的章节数')
     return
   }
 
   try {
     const response = await api.createScheduledWatchdogTask({
-      job_id: `watchdog_${watchdogForm.novel_name}`,
+      job_id: watchdogForm.generate_all ? 'watchdog_all' : `watchdog_${watchdogForm.novel_name}`,
       cron: watchdogForm.cron,
-      novel_name: watchdogForm.novel_name,
+      novel_name: watchdogForm.generate_all ? '' : watchdogForm.novel_name,
       chapter_count: watchdogForm.chapter_count,
-      thread_count: watchdogForm.thread_count
+      thread_count: watchdogForm.thread_count,
+      generate_all: watchdogForm.generate_all,
+      auto_shutdown: watchdogForm.auto_shutdown
     })
 
     if (response.status === 'success') {
@@ -415,12 +476,12 @@ const handleSetWatchdogTask = async () => {
 }
 
 const handleDeleteWatchdogTask = async () => {
-  if (!watchdogForm.novel_name) {
-    ElMessage.warning('请先选择小说名')
+  if (!watchdogForm.generate_all && !watchdogForm.novel_name) {
+    ElMessage.warning('请先选择小说名或开启按导入顺序批量生成')
     return
   }
 
-  const jobId = `watchdog_${watchdogForm.novel_name}`
+  const jobId = watchdogForm.generate_all ? 'watchdog_all' : `watchdog_${watchdogForm.novel_name}`
 
   try {
     await ElMessageBox.confirm('确定要删除看门狗任务吗?', '提示', {
@@ -487,7 +548,8 @@ const handleSetParseTask = async () => {
       cron: parseForm.cron,
       novel_name: parseForm.parse_all ? '' : parseForm.novel_name,
       chapter_count: parseForm.chapter_count,
-      thread_count: parseForm.thread_count
+      thread_count: parseForm.thread_count,
+      auto_shutdown: parseForm.auto_shutdown
     })
 
     if (response.status === 'success') {
@@ -626,11 +688,26 @@ const formatDateTime = (dateString) => {
   })
 }
 
+const loadGpuInfo = async () => {
+  try {
+    gpuInfo.value = await api.getTtsGpuInfo()
+  } catch (error) {
+    console.error('获取GPU资源信息失败:', error)
+  }
+}
+
+const handleTabChange = (tabName) => {
+  if (tabName === 'watchdog') {
+    loadGpuInfo()
+  }
+}
+
 onMounted(async () => {
   await loadNovelNames()
   await loadScheduledJobs()
   await loadParseTaskStatus()
   await loadWatchdogTaskStatus()
+  loadGpuInfo()
 
   setInterval(async () => {
     await loadParseTaskStatus()

@@ -31,16 +31,23 @@
 
         <el-divider content-position="left">API 配置</el-divider>
 
+        <el-form-item label="OpenCode Go 套餐" prop="is_opencode_go">
+          <el-switch v-model="formData.is_opencode_go" @change="handleOpenCodeGoChange" />
+          <div style="color: #909399; font-size: 12px; margin-top: 5px; width: 100%; line-height: 1.5;">
+            开启后无需填写 Base URL，只需输入 API Key 和模型名称，系统将自动请求 OpenCode Go 地址（<code>{{ opencodeGoBaseUrl }}</code>）
+          </div>
+        </el-form-item>
+
         <el-form-item label="API Key" prop="api_key">
           <el-input
             v-model="formData.api_key"
             type="password"
-            placeholder="请输入 API Key"
+            :placeholder="formData.is_opencode_go ? '请输入 OpenCode Go API Key' : '请输入 API Key'"
             show-password
           />
         </el-form-item>
 
-        <el-form-item label="Base URL" prop="base_url">
+        <el-form-item v-if="!formData.is_opencode_go" label="Base URL" prop="base_url">
           <el-input
             v-model="formData.base_url"
             placeholder="请输入 Base URL"
@@ -50,8 +57,11 @@
         <el-form-item label="模型名称" prop="model_name">
           <el-input
             v-model="formData.model_name"
-            placeholder="请输入模型名称"
+            :placeholder="formData.is_opencode_go ? '请输入 OpenCode Go 模型名称（如 kimi-k3、glm-5.4、deepseek-v4.1-flash、minimax-m4）' : '请输入模型名称'"
           />
+          <div v-if="formData.is_opencode_go" style="color: #909399; font-size: 12px; margin-top: 5px;">
+            常用模型示例：<code>kimi-k3</code>、<code>glm-5.4</code>、<code>deepseek-v4.1-flash</code>、<code>minimax-m4</code>、<code>qwen3.8-max</code>（也兼容带 <code>opencode-go/</code> 前缀）
+          </div>
         </el-form-item>
 
         <el-form-item label="最大 Token" prop="max_token">
@@ -212,13 +222,14 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import api from '@/api'
 
 const loading = ref(false)
 const saving = ref(false)
 const formRef = ref(null)
+const opencodeGoBaseUrl = ref('https://opencode.ai/inference/go/openai/v1')
 
 const ttsStatus = ref('stopped')
 const ttsLoading = ref(false)
@@ -227,6 +238,7 @@ let statusPollTimer = null
 const formData = reactive({
   database_name: 'novels.db',
   max_section_length: 3000,
+  is_opencode_go: false,
   api_key: '',
   base_url: 'https://api.openai.com/v1',
   model_name: 'gpt-3.5-turbo',
@@ -242,7 +254,7 @@ const formData = reactive({
   speech_speed: 0.9
 })
 
-const formRules = {
+const formRules = computed(() => ({
   database_name: [
     { required: true, message: '请输入数据库名', trigger: 'blur' }
   ],
@@ -252,9 +264,9 @@ const formRules = {
   api_key: [
     { required: true, message: '请输入 API Key', trigger: 'blur' }
   ],
-  base_url: [
-    { required: true, message: '请输入 Base URL', trigger: 'blur' }
-  ],
+  base_url: formData.is_opencode_go
+    ? []
+    : [{ required: true, message: '请输入 Base URL', trigger: 'blur' }],
   model_name: [
     { required: true, message: '请输入模型名称', trigger: 'blur' }
   ],
@@ -267,15 +279,25 @@ const formRules = {
   bind_audio_presence_rate: [
     { required: true, message: '请输入绑定音频的出场率', trigger: 'blur' }
   ]
+}))
+
+const handleOpenCodeGoChange = () => {
+  if (formRef.value) {
+    formRef.value.clearValidate('base_url')
+  }
 }
 
 const loadSettings = async () => {
   loading.value = true
   try {
     const data = await api.getSettings()
+    if (data.opencode_go_base_url) {
+      opencodeGoBaseUrl.value = data.opencode_go_base_url
+    }
     Object.assign(formData, {
       database_name: data.database_name || 'novels.db',
       max_section_length: data.max_section_length || 3000,
+      is_opencode_go: Boolean(data.is_opencode_go ?? false),
       api_key: data.api_key || '',
       base_url: data.base_url || 'https://api.openai.com/v1',
       model_name: data.model_name || 'gpt-3.5-turbo',

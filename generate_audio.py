@@ -1,7 +1,11 @@
 import re
+import sys
 import threading
+import multiprocessing
+import subprocess
 import os
 import gc
+from functools import lru_cache
 from pathlib import Path
 
 from pydub import AudioSegment
@@ -11,22 +15,42 @@ import soundfile as sf
 
 from bean.beans import RoleAudio, Role
 from utils.config import load_config
-from logger import log, log_error
-from luxtts_voice_api.luxtts_voice import LuxTTSONNX
+from logger import log as _raw_log, log_error as _raw_log_error
+from luxtts_voice_api.luxtts_voice import LuxTTSONNX, SAMPLE_RATE as LUXTTS_SAMPLE_RATE, load_audio
 config_path = Path(__file__).resolve().parent / "config/lively_config.json"
 ROOT_DIR = Path(__file__).resolve().parent
 
 import json
-import os
-from bean.beans import Novel, NovelName, get_db, Role
+from bean.beans import Novel, NovelName, get_db
 
 import concurrent.futures
-from typing import List, Dict, Optional, Callable
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 import asyncio
 import time
 import traceback
 import queue
 remove_silence_lock = threading.Lock()
+
+# 子进程工作模式日志回调：设置后本模块 log/log_error 通过队列回传给主进程统一落盘和推送前端
+_worker_log_sink: Optional[Callable[[str, str], None]] = None
+
+
+def log(message) -> None:
+    if _worker_log_sink is not None:
+        _worker_log_sink("info", str(message))
+    else:
+        _raw_log(message)
+
+
+def log_error(message: Optional[str] = None) -> None:
+    if _worker_log_sink is not None:
+        detail = str(message or "")
+        tb = traceback.format_exc()
+        if tb and "NoneType: None" not in tb:
+            detail = f"{detail}\n{tb}" if detail else tb
+        _worker_log_sink("error", detail)
+    else:
+        _raw_log_error(message)
 
 # ====================== LuxTTS-ONNX（DirectML / AMD 显卡）相关配置 ======================
 # 模型目录：默认与本工程一起放在 luxtts_voice_api/models 下
@@ -35,19 +59,38 @@ LUXTTS_MODEL_DIR = ROOT_DIR / "luxtts_voice_api" / "models"
 LUXTTS_DEVICE = os.environ.get("LUXTTS_DEVICE", "dml")
 # 参考音频最多取前 20 秒（LuxTTS 单次编码上限，超过部分会被自动截断）
 REF_AUDIO_DURATION = 20.0
-# 参考音频音量归一化目标
+# 参考音频音量归一化目标（传给 encode_voice 的兜底值；编码前已按 K 加权有声响度对齐）
 REF_TARGET_RMS = 0.01
-# 合成输出音量归一化目标（模型把参考音频的音量带到输出上，靠它做第一次对齐）
-SYNTH_TARGET_RMS = 0.1
-# 每句话输出后的响度归一化目标（“有声帧”的 RMS）：统一旁白/对白/长短句的实际音量
+# 参考音频编码前的目标有声响度（避免过轻参考音频被二次衰减、过响参考音频触发声码器削波）
+REF_ENCODE_ACTIVE_RMS = 0.10
+# 合成阶段传给 LuxTTS 的 target_rms：设为 0.01 以避免参考音频停顿占比不同导致额外衰减
+SYNTH_TARGET_RMS = 0.01
+# 4 步流匹配默认时间步偏移（0.5~0.9；0.5 可显著避免句首/分句能量塌陷且不损失速度）
+SYNTH_T_SHIFT = 0.5
+# 每句话输出后的响度归一化目标（对应约 -20 LUFS 的 K 加权有声响度）
 SYNTH_OUTPUT_RMS = 0.10
-# 归一化后的峰值上限，避免削波
-SYNTH_PEAK_LIMIT = 0.98
-# 归一化增益的上下限，避免把气声/杂音放得过大、或把正常句压得过小
-SYNTH_GAIN_MIN = 0.5
-SYNTH_GAIN_MAX = 2.5
-# ONNX Runtime 的 DirectML 会话在多线程下并发推理不安全，这里统一串行化
+# K 加权响度相对未加权有声 RMS 的等效换算系数（维持整体主观听感一致）
+K_RMS_SCALE = 1.10
+# 软限幅峰值上限（仅平滑压缩瞬态尖峰，避免整句被单个尖峰拉低）
+SYNTH_PEAK_LIMIT = 0.96
+# 局部与全局响度均衡增益上下限（足够覆盖偏轻/偏响参考音色与句内塌陷分句）
+SYNTH_GAIN_MIN = 0.2
+SYNTH_GAIN_MAX = 8.0
+# 单模型实例锁兜底（每个 LuxTTSONNX 实例会在 create_luxtts_model 中绑定独立锁；
+# 多模型真正并发通过独立进程隔离 DirectML 上下文，避免同进程并发触发 887A0005）
 TTS_INFER_LOCK = threading.RLock()
+
+# GPU 资源实测基准（基于 LuxTTS-ONNX + DirectML：单模型约 1950MB 专用显存）
+PER_MODEL_VRAM_MB = 1950.0
+DEFAULT_SYSTEM_BASE_VRAM_MB = 2350.0
+GPU_UTIL_BY_THREADS = {1: 67, 2: 82, 3: 96, 4: 98}
+_GPU_MEM_CACHE: Dict[str, Any] = {"ts": 0.0, "dedicated_mb": None}
+
+
+def _get_infer_lock(lux_tts) -> threading.RLock:
+    """获取模型实例专属推理锁，确保不同实例互不阻塞。"""
+    lock = getattr(lux_tts, "_infer_lock", None)
+    return lock if lock is not None else TTS_INFER_LOCK
 
 
 def create_luxtts_model(model_dir=None, device: Optional[str] = None, verbose: bool = True) -> LuxTTSONNX:
@@ -71,6 +114,7 @@ def create_luxtts_model(model_dir=None, device: Optional[str] = None, verbose: b
         device=resolved_device,
         verbose=verbose,
     )
+    tts._infer_lock = threading.RLock()
     log(f"LuxTTS-ONNX 模型已加载 | 模型目录={resolved_dir} | 设备={tts.device} | "
         f"执行后端={tts.active_providers} | 输出采样率={tts.out_sr}Hz")
     return tts
@@ -80,7 +124,7 @@ def close_luxtts_model(lux_tts) -> None:
     """释放 LuxTTS-ONNX 模型占用的显存（DirectML 会话靠释放引用回收）。"""
     if lux_tts is None:
         return
-    with TTS_INFER_LOCK:
+    with _get_infer_lock(lux_tts):
         for attr in ("text_encoder", "fm_decoder", "vocos", "tokenizer"):
             try:
                 setattr(lux_tts, attr, None)
@@ -118,24 +162,123 @@ def get_prompt_text(role_audio: RoleAudio) -> str:
 
 def encode_role_voice(lux_tts, role_audio: RoleAudio, duration: float = REF_AUDIO_DURATION,
                       target_rms: float = REF_TARGET_RMS) -> Dict:
-    """把一个角色的参考音频编码成 LuxTTS 音色（voice prompt）。"""
+    """把一个角色的参考音频编码成 LuxTTS 音色（voice prompt）。
+
+    编码前先做去直流/次低频与 K 加权有声响度预对齐，确保不同底噪、不同录制电平的
+    参考音频在相同声学电平下进入编码器，避免安静音色被二次衰减或高电平音色削波。
+    """
     audio_path = resolve_role_audio_path(role_audio)
     if not audio_path or not os.path.isfile(audio_path):
         raise FileNotFoundError(f"角色音频文件不存在: role={getattr(role_audio, 'role_name', '?')}, path={audio_path}")
     prompt_text = get_prompt_text(role_audio)
     if not prompt_text:
         raise ValueError(f"角色参考文本为空，无法编码: role={getattr(role_audio, 'role_name', '?')}")
-    with TTS_INFER_LOCK:
+    wav_ref = load_audio(audio_path, sr=LUXTTS_SAMPLE_RATE)
+    max_sec = duration if duration and duration > 0 else REF_AUDIO_DURATION
+    max_samples = int(max_sec * LUXTTS_SAMPLE_RATE)
+    if len(wav_ref) > max_samples:
+        wav_ref = wav_ref[:max_samples]
+    hp_h, _ = _get_loudness_filters(LUXTTS_SAMPLE_RATE)
+    wav_ref = _fft_filter(wav_ref, hp_h)
+    ref_k_rms = active_k_rms(wav_ref, LUXTTS_SAMPLE_RATE)
+    if ref_k_rms > 1e-6:
+        gain = float(np.clip((REF_ENCODE_ACTIVE_RMS * K_RMS_SCALE) / ref_k_rms, 0.2, 5.0))
+        wav_ref = _soft_limit_peaks(wav_ref * gain, knee=0.80, limit=0.95)
+    with _get_infer_lock(lux_tts):
         return lux_tts.encode_voice(
-            audio_path,
+            wav_ref,
             text=prompt_text,
             duration=duration,
             target_rms=target_rms,
+            sr=LUXTTS_SAMPLE_RATE,
         )
 
 
+def _biquad_impulse(b, a, n_imp: int = 2048) -> np.ndarray:
+    """计算二阶 IIR 滤波器的截断脉冲响应（Direct Form II 转置）。"""
+    h = np.zeros(n_imp, dtype=np.float64)
+    z1 = z2 = 0.0
+    b0, b1, b2 = b
+    a1, a2 = a[1], a[2]
+    for i in range(n_imp):
+        x = 1.0 if i == 0 else 0.0
+        y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        h[i] = y
+    return h
+
+
+@lru_cache(maxsize=16)
+def _get_loudness_filters(sr: int, n_imp: int = 2048):
+    """按采样率缓存 70Hz 高通滤波器与 ITU-R BS.1770 K 加权滤波器的脉冲响应。"""
+    w0 = 2.0 * np.pi * 70.0 / sr
+    cos_w0 = np.cos(w0)
+    alpha = np.sin(w0) / np.sqrt(2.0)
+    a0 = 1.0 + alpha
+    hp_h = _biquad_impulse(
+        [((1.0 + cos_w0) / 2.0) / a0, (-(1.0 + cos_w0)) / a0, ((1.0 + cos_w0) / 2.0) / a0],
+        [1.0, (-2.0 * cos_w0) / a0, (1.0 - alpha) / a0],
+        n_imp,
+    )
+    # ITU-R BS.1770 Stage 1: 高频搁架（>1.6kHz 约 +4dB）
+    f0_s1, gain_db, q_s1 = 1681.974450955533, 3.999843853973347, 0.7071752369554196
+    k1 = np.tan(np.pi * f0_s1 / sr)
+    vh = 10.0 ** (gain_db / 20.0)
+    vb = vh ** 0.4996667741545416
+    a0_s1 = 1.0 + k1 / q_s1 + k1 * k1
+    h1 = _biquad_impulse(
+        [(vh + vb * k1 / q_s1 + k1 * k1) / a0_s1, 2.0 * (k1 * k1 - vh) / a0_s1, (vh - vb * k1 / q_s1 + k1 * k1) / a0_s1],
+        [1.0, 2.0 * (k1 * k1 - 1.0) / a0_s1, (1.0 - k1 / q_s1 + k1 * k1) / a0_s1],
+        n_imp,
+    )
+    # ITU-R BS.1770 Stage 2: RLB 高通（约 38Hz）
+    f0_s2, q_s2 = 38.13547087602444, 0.5003270373238773
+    k2 = np.tan(np.pi * f0_s2 / sr)
+    a0_s2 = 1.0 + k2 / q_s2 + k2 * k2
+    h2 = _biquad_impulse(
+        [1.0 / a0_s2, -2.0 / a0_s2, 1.0 / a0_s2],
+        [1.0, 2.0 * (k2 * k2 - 1.0) / a0_s2, (1.0 - k2 / q_s2 + k2 * k2) / a0_s2],
+        n_imp,
+    )
+    kw_h = np.convolve(h1, h2)[:n_imp]
+    return hp_h, kw_h
+
+
+def _fft_filter(wav: np.ndarray, impulse: np.ndarray) -> np.ndarray:
+    """用 FFT 线性卷积施加因果滤波器，无需外部 scipy 依赖。"""
+    if wav is None or len(wav) == 0:
+        return wav
+    n_fft = 1 << int(np.ceil(np.log2(len(wav) + len(impulse) - 1)))
+    y = np.fft.irfft(
+        np.fft.rfft(np.asarray(wav, dtype=np.float64), n=n_fft) * np.fft.rfft(impulse, n=n_fft),
+        n=n_fft,
+    )
+    return y[:len(wav)].astype(np.float32)
+
+
+def _soft_limit_peaks(wav: np.ndarray, knee: float = 0.80, limit: float = SYNTH_PEAK_LIMIT) -> np.ndarray:
+    """C1 连续软膝限幅器：knee 以内完全无损，超过 knee 的瞬态尖峰平滑压限到 limit 以内。"""
+    if wav is None or len(wav) == 0:
+        return wav
+    ax = np.abs(wav)
+    mask = ax > knee
+    if not np.any(mask):
+        return wav
+    out = wav.copy()
+    headroom = max(limit - knee, 1e-4)
+    out[mask] = np.sign(wav[mask]) * (knee + headroom * np.tanh((ax[mask] - knee) / headroom))
+    return out
+
+
+def _convolve_centered(arr: np.ndarray, kern: np.ndarray) -> np.ndarray:
+    """保持输出长度与 arr 严格一致的中心卷积（兼容比卷积核更短的语音岛）。"""
+    offset = len(kern) // 2
+    return np.convolve(arr, kern, mode="full")[offset: offset + len(arr)]
+
+
 def active_rms(wav: np.ndarray, sr: int = 24000, frame_ms: float = 20.0) -> float:
-    """计算“有声部分”的 RMS：先按帧算能量，丢掉静音帧，避免停顿把平均值拉低。"""
+    """计算“有声部分”的 RMS：先按帧算能量，丢掉静音帧，避免停顿或单帧毛刺把结果拉偏。"""
     if wav is None or len(wav) == 0:
         return 0.0
     frame = max(1, int(sr * frame_ms / 1000))
@@ -143,7 +286,31 @@ def active_rms(wav: np.ndarray, sr: int = 24000, frame_ms: float = 20.0) -> floa
     if n <= 0:
         return float(np.sqrt(np.mean(np.square(wav))))
     frame_rms = np.sqrt(np.mean(np.square(wav[: n * frame].reshape(n, frame)), axis=1))
-    threshold = max(1e-4, 0.05 * float(frame_rms.max()))
+    nz = frame_rms[frame_rms > 1e-5]
+    if len(nz) == 0:
+        return 0.0
+    threshold = max(1e-4, 0.04 * float(np.percentile(nz, 95)))
+    voiced = frame_rms[frame_rms >= threshold]
+    if len(voiced) == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(voiced))))
+
+
+def active_k_rms(wav: np.ndarray, sr: int = 24000, frame_ms: float = 20.0) -> float:
+    """计算 ITU-R BS.1770 K 加权后的有声部分 RMS（更贴近人耳主观响度）。"""
+    if wav is None or len(wav) == 0:
+        return 0.0
+    _, kw_h = _get_loudness_filters(sr)
+    kw = _fft_filter(np.asarray(wav, dtype=np.float32).reshape(-1), kw_h)
+    frame = max(1, int(round(sr * frame_ms / 1000.0)))
+    n = len(kw) // frame
+    if n <= 0:
+        return float(np.sqrt(np.mean(np.square(kw))))
+    frame_rms = np.sqrt(np.mean(np.square(kw[: n * frame].reshape(n, frame)), axis=1))
+    nz = frame_rms[frame_rms > 1e-5]
+    if len(nz) == 0:
+        return 0.0
+    threshold = max(0.004, 0.04 * float(np.percentile(nz, 95)))
     voiced = frame_rms[frame_rms >= threshold]
     if len(voiced) == 0:
         return 0.0
@@ -155,27 +322,121 @@ def normalize_speech_loudness(wav: np.ndarray, sr: int = 24000,
                               peak_limit: float = SYNTH_PEAK_LIMIT,
                               gain_min: float = SYNTH_GAIN_MIN,
                               gain_max: float = SYNTH_GAIN_MAX) -> np.ndarray:
-    """把一句话的响度归一到统一目标，并做峰值限制。
+    """基于 K 加权主观响度与语音岛隔离的平滑音量均衡 + 软膝峰值限幅。
 
-    为什么需要：LuxTTS-ONNX 每句话的输出电平会随文本长短/内容浮动，
-    参考音频音量也会被带到输出上（模型只在参考音量 < target_rms 时按比例衰减）。
-    直接拼接会出现“同一本书里某几句明显小声”，这里按“有声帧 RMS”统一到同一响度。
+    为什么需要：
+    1. LuxTTS-ONNX 在 4 步流匹配下，同一句话内不同分句也会出现 10~18dB 能量塌陷；
+    2. 不同音色/频谱倾斜会导致相同未加权 RMS 听起来仍忽大忽小；
+    3. 直接按整句最大峰值衰减会把有单点尖峰的句子整句拉低。
     """
     if wav is None or len(wav) == 0:
         return wav
     wav = np.asarray(wav, dtype=np.float32).reshape(-1)
-    rms = active_rms(wav, sr)
-    if rms <= 1e-6:
-        return wav
-    gain = float(np.clip(target_rms / rms, gain_min, gain_max))
-    out = wav * gain
-    peak = float(np.max(np.abs(out))) if len(out) else 0.0
-    if peak > peak_limit and peak > 0:
-        out = out * (peak_limit / peak)
+    sr = max(8000, int(sr))
+    hp_h, kw_h = _get_loudness_filters(sr)
+    wav_hp = _fft_filter(wav, hp_h)
+    kw = _fft_filter(wav_hp, kw_h)
+
+    target_k_rms = float(target_rms) * K_RMS_SCALE
+    knee = min(0.80, float(peak_limit) * 0.83)
+
+    frame_ms = 20.0
+    frame_len = max(1, int(round(sr * frame_ms / 1000.0)))
+    n_frames = len(kw) // frame_len
+    if n_frames < 3:
+        kr = float(np.sqrt(np.mean(np.square(kw))))
+        if kr <= 1e-6:
+            return wav_hp
+        g = float(np.clip(target_k_rms / kr, gain_min, gain_max))
+        return _soft_limit_peaks(wav_hp * g, knee=knee, limit=peak_limit).astype(np.float32)
+
+    k_frames = kw[: n_frames * frame_len].reshape(n_frames, frame_len)
+    k_rms_f = np.sqrt(np.mean(np.square(k_frames), axis=1))
+    nz = k_rms_f[k_rms_f > 1e-5]
+    if len(nz) == 0:
+        return wav_hp
+
+    ref_p95 = float(np.percentile(nz, 95))
+    speech_thr = max(0.004, 0.035 * ref_p95)
+    is_speech = k_rms_f >= speech_thr
+    if not np.any(is_speech):
+        return wav_hp
+
+    # 桥接 <=140ms 的辅音/词间短停顿，形成独立的语意/分句语音岛，避免跨停顿串扰增益
+    bridge_frames = max(1, int(round(140.0 / frame_ms)))
+    islands_mask = is_speech.copy()
+    i = 0
+    while i < n_frames:
+        if not islands_mask[i]:
+            j = i
+            while j < n_frames and not islands_mask[j]:
+                j += 1
+            if i > 0 and j < n_frames and (j - i) <= bridge_frames:
+                islands_mask[i:j] = True
+            i = j
+        else:
+            i += 1
+
+    global_k_rms = float(np.sqrt(np.mean(np.square(k_rms_f[is_speech]))))
+    frame_gain = np.ones(n_frames, dtype=np.float64)
+
+    half_w = max(2, int(round(0.25 / (frame_ms / 1000.0))))
+    kern = np.hanning(2 * half_w + 3)[1:-1]
+    kern /= kern.sum()
+
+    i = 0
+    while i < n_frames:
+        if islands_mask[i]:
+            j = i
+            while j < n_frames and islands_mask[j]:
+                j += 1
+            isl_speech = is_speech[i:j].astype(np.float64)
+            isl_ms = (k_rms_f[i:j].astype(np.float64) ** 2) * isl_speech
+            num = _convolve_centered(isl_ms, kern)
+            den = _convolve_centered(isl_speech, kern)
+            isl_voiced = k_rms_f[i:j][is_speech[i:j]]
+            isl_rms = float(np.sqrt(np.mean(np.square(isl_voiced)))) if len(isl_voiced) else global_k_rms
+            local_rms = np.where(den > 1e-6, np.sqrt(np.maximum(num / np.maximum(den, 1e-9), 0.0)), isl_rms)
+            # 防止极弱底噪/气声被过度放大
+            eff_rms = np.maximum(local_rms, 0.007)
+            raw_gain = target_k_rms / eff_rms
+            if isl_rms < 0.008 and isl_rms < 0.12 * ref_p95:
+                raw_gain = np.minimum(raw_gain, 1.2)
+            frame_gain[i:j] = np.clip(raw_gain, gain_min, gain_max)
+            i = j
+        else:
+            i += 1
+
+    # 静音间隙内线性平滑插值增益，保证过渡无爆音且静音不被抬升
+    speech_idx = np.flatnonzero(is_speech)
+    gain_interp = np.interp(np.arange(n_frames), speech_idx, frame_gain[speech_idx])
+    sm_len = max(3, int(round(0.08 / (frame_ms / 1000.0)))) | 1
+    sm_k = np.hanning(sm_len + 2)[1:-1]
+    sm_k /= sm_k.sum()
+    gain_smooth = np.convolve(np.pad(gain_interp, sm_len // 2, mode="edge"), sm_k, mode="valid")[:n_frames]
+
+    frame_centers = (np.arange(n_frames) + 0.5) * frame_len
+    sample_gain = np.interp(np.arange(len(wav_hp), dtype=np.float64), frame_centers, gain_smooth).astype(np.float32)
+
+    out = _soft_limit_peaks(wav_hp * sample_gain, knee=knee, limit=peak_limit)
+
+    # 末级全局 K 加权响度校准，确保整句输出精确落在目标电平
+    kw2 = _fft_filter(out, kw_h)
+    k2_frames = kw2[: n_frames * frame_len].reshape(n_frames, frame_len)
+    k2_rms_f = np.sqrt(np.mean(np.square(k2_frames), axis=1))
+    nz2 = k2_rms_f[k2_rms_f > 1e-5]
+    if len(nz2) > 0:
+        thr2 = max(0.005, 0.05 * float(np.percentile(nz2, 95)))
+        act2 = k2_rms_f[k2_rms_f >= thr2]
+        if len(act2) > 0:
+            final_k_rms = float(np.sqrt(np.mean(np.square(act2))))
+            if final_k_rms > 1e-6:
+                adj = float(np.clip(target_k_rms / final_k_rms, 0.4, 2.5))
+                out = _soft_limit_peaks(out * adj, knee=knee, limit=peak_limit)
     return out.astype(np.float32)
 
 
-def synthesize_speech(lux_tts, text: str, voice: Dict, num_steps: int, t_shift: float = 0.9,
+def synthesize_speech(lux_tts, text: str, voice: Dict, num_steps: int, t_shift: float = SYNTH_T_SHIFT,
                       speed: float = 1.0, guidance_scale: float = 3.0,
                       target_rms: float = SYNTH_TARGET_RMS) -> np.ndarray:
     """调用 LuxTTS-ONNX 合成一句话，返回 24kHz float32 单声道波形。
@@ -185,7 +446,7 @@ def synthesize_speech(lux_tts, text: str, voice: Dict, num_steps: int, t_shift: 
     """
     if not text or not str(text).strip():
         return np.zeros(0, dtype=np.float32)
-    with TTS_INFER_LOCK:
+    with _get_infer_lock(lux_tts):
         wav = lux_tts.synthesize(
             text,
             voice,
@@ -782,11 +1043,23 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
         narration_role_audio = RoleAudio.select().where(
             RoleAudio.role_name == narration_role.bind_audio_name
         ).get_or_none()
-        # 获取旁白音色：参考音频 + 参考音频对应的文字 -> LuxTTS voice prompt
+        # 获取旁白音色：优先复用预加载/已缓存音色，否则按需编码并缓存
         narration_encode_start = time.time()
-        narration_voice = await asyncio.to_thread(encode_role_voice, lux_tts, narration_role_audio)
+        narration_voice = None
+        if isinstance(role_audio_id, list):
+            for prompt_id in role_audio_id:
+                if narration_role_audio.role_name == prompt_id.get("audio_role_name"):
+                    narration_voice = prompt_id.get("prompt_id")
+                    break
+        if narration_voice is None:
+            narration_voice = await asyncio.to_thread(encode_role_voice, lux_tts, narration_role_audio)
+            if isinstance(role_audio_id, list):
+                role_audio_id.append({
+                    "audio_role_name": narration_role_audio.role_name,
+                    "prompt_id": narration_voice,
+                })
         narration_encode_seconds = time.time() - narration_encode_start
-        log(f"旁白音色已编码：小说角色={narration_role.role_name}，音频角色={narration_role_audio.role_name}，"
+        log(f"旁白音色已就绪：小说角色={narration_role.role_name}，音频角色={narration_role_audio.role_name}，"
             f"用时={narration_encode_seconds:.2f}s")
         chapter_name = "-".join(chapter_role_list[0].get('text').strip().split())
 
@@ -794,7 +1067,8 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
 
         generate_chapter_audio_duration = 0
         generate_chapter_audio_time = 0
-        t_shift = 0.9
+        t_shift_cfg = load_config(config_path, "tts_t_shift")
+        t_shift = float(t_shift_cfg) if t_shift_cfg is not None else SYNTH_T_SHIFT
         # 从配置文件加载生成步数和语音速度（LuxTTS 蒸馏模型推荐 4 步，8 步音质更好但慢约 1.9 倍）
         num_steps = int(load_config(config_path, "inference_steps") or 4)
         speed = load_config(config_path, "speech_speed") or 0.9
@@ -807,6 +1081,7 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
             stats["speed"] = speed
             stats["sample_rate"] = sample_rate
             stats["encode_seconds"] = stats.get("encode_seconds", 0.0) + narration_encode_seconds
+        extra_role_voices: Dict[str, Dict] = {}
         for (index,chapter_role) in enumerate(chapter_role_list):
             # 每次循环都检查是否被取消
             if cancel_event and cancel_event.is_set():
@@ -827,7 +1102,7 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
             start_time = time.time()
             wav_duration = 0
             duration_before = generate_chapter_audio_duration
-            temp_save_wav_file_path = temp_path / f"{chapter_name}-{index}.wav"
+            temp_save_wav_file_path = temp_path / f"{novel_id}-{chapter_name}-{index}.wav"
             # chapter_text = chapter_role.get("text").replace("…","").replace("·","").replace("(","").replace(")","").replace("[","").replace("]","").replace("{","").replace("}","").replace("<","").replace(">","").replace("-","").replace("_","").replace("@","").replace("#","").replace("*","").replace("\\","").replace("|","").replace("~","").replace("`","").replace(".","").replace("　","").replace("　","").replace("—","")
             chapter_text = convert_text(chapter_role.get("text"))
             if chapter_text == "":
@@ -840,8 +1115,10 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
                 chapter_text = chapter_text.replace("「", "").replace("」", "").replace("”", "").replace("”", "").replace("？", "").replace("?","").replace("!", "").replace("！", "")
                 if chapter_text == "":
                     continue
-                wav = synthesize_speech(lux_tts, chapter_text, narration_voice,
-                                        num_steps=num_steps, t_shift=t_shift, speed=speed)
+                wav = await asyncio.to_thread(
+                    synthesize_speech, lux_tts, chapter_text, narration_voice,
+                    num_steps=num_steps, t_shift=t_shift, speed=speed
+                )
                 sf.write(temp_save_wav_file_path, wav, sample_rate)
                 wav_file_path_list.append(temp_save_wav_file_path)
                 wav_duration = len(wav) / sample_rate
@@ -866,12 +1143,20 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
                     "text":"小说内容"
                     }]
                     """
+                if role_voice is None and role_name in extra_role_voices:
+                    role_voice = extra_role_voices[role_name]
                 if role_voice is None:
                     print(f"找不到音频角色：{role_name}，正在加载音频角色")
                     log(f"找不到音频角色：{role_name}，正在加载音频角色")
                     role_audio_data = RoleAudio.get(role_name=chapter_role.get("bind_role_audio_name"))
                     role_encode_start = time.time()
                     role_voice = await asyncio.to_thread(encode_role_voice, lux_tts, role_audio_data)
+                    extra_role_voices[role_name] = role_voice
+                    if isinstance(role_audio_id, list):
+                        role_audio_id.append({
+                            "audio_role_name": role_name,
+                            "prompt_id": role_voice,
+                        })
                     if stats is not None:
                         stats["encode_seconds"] = stats.get("encode_seconds", 0.0) + (time.time() - role_encode_start)
                 result_list = extract_dialogue_and_narration(chapter_text)
@@ -884,12 +1169,16 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
                             "？", "").replace("?", "").replace("!", "").replace("！", "")
                         if result_text == "":
                             continue
-                        wav = synthesize_speech(lux_tts, result_text, role_voice,
-                                                num_steps=num_steps, t_shift=t_shift, speed=speed)
+                        wav = await asyncio.to_thread(
+                            synthesize_speech, lux_tts, result_text, role_voice,
+                            num_steps=num_steps, t_shift=t_shift, speed=speed
+                        )
                     else:
                         print("是旁白的语句")
-                        wav = synthesize_speech(lux_tts, result_text, narration_voice,
-                                                num_steps=num_steps, t_shift=t_shift, speed=speed)
+                        wav = await asyncio.to_thread(
+                            synthesize_speech, lux_tts, result_text, narration_voice,
+                            num_steps=num_steps, t_shift=t_shift, speed=speed
+                        )
                     # temp_save_wav_file_path = temp_path / f"{chapter_name}-{index}.wav"
                     temp_save_wav_file_path = str(temp_save_wav_file_path).replace(".wav","")+f"-{result_index}.wav"
                     sf.write(temp_save_wav_file_path, wav, sample_rate)
@@ -1071,6 +1360,553 @@ async def generate_chapter_audio_test(chapter_role_list,role_audio_id,novel_name
         log_error(f"generate_chapter_audio_test 生成章节音频测试失败 (novel_name={novel_name}): {str(e)}")
         traceback.print_exc()
         return False
+
+
+# ====================== 真正多模型并发合成池 & GPU 资源评估 ======================
+
+def _detect_gpu_hardware() -> tuple[str, float]:
+    """检测当前主机主独立显卡名称与总显存（MB），非 Windows 或失败时安全降级。"""
+    if sys.platform != "win32":
+        return "GPU (DirectML/非Windows)", 0.0
+    try:
+        import winreg
+        base = r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        best_name = ""
+        best_mb = 0.0
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub) as key:
+                        desc, _ = winreg.QueryValueEx(key, "DriverDesc")
+                        raw_vram, _ = winreg.QueryValueEx(key, "HardwareInformation.qwMemorySize")
+                        if isinstance(raw_vram, bytes):
+                            raw_vram = int.from_bytes(raw_vram, "little")
+                        vram_mb = round(float(raw_vram) / (1024.0 * 1024.0), 1)
+                        if vram_mb > best_mb:
+                            best_mb = vram_mb
+                            best_name = str(desc)
+                except OSError:
+                    continue
+        if best_name:
+            return best_name, best_mb
+    except Exception:
+        pass
+    return "DirectML GPU", 0.0
+
+
+def _query_current_dedicated_vram_mb(cache_ttl: float = 10.0) -> Optional[float]:
+    """查询系统当前已占用专用显存（MB），带短期缓存，避免高频阻塞接口。"""
+    if sys.platform != "win32":
+        return None
+    now = time.time()
+    if now - float(_GPU_MEM_CACHE.get("ts") or 0.0) < cache_ttl and _GPU_MEM_CACHE.get("dedicated_mb") is not None:
+        return _GPU_MEM_CACHE["dedicated_mb"]
+    try:
+        ps = (
+            "(Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples "
+            "| Measure-Object -Property CookedValue -Sum | Select-Object -ExpandProperty Sum"
+        )
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps],
+            text=True,
+            timeout=2.0,
+        ).strip()
+        mb = round(float(out) / (1024.0 * 1024.0), 1) if out else None
+        _GPU_MEM_CACHE["ts"] = now
+        _GPU_MEM_CACHE["dedicated_mb"] = mb
+        return mb
+    except Exception:
+        return _GPU_MEM_CACHE.get("dedicated_mb")
+
+
+def get_gpu_resource_profile(model_loaded: bool = False, device: Optional[str] = None) -> Dict[str, Any]:
+    """返回当前 GPU 硬件与 LuxTTS 单模型显存/算力基准信息，供前端实时预估。"""
+    resolved_device = (
+        device or os.environ.get("LUXTTS_DEVICE") or load_config(config_path, "tts_device") or LUXTTS_DEVICE
+    )
+    if str(resolved_device).lower() == "cpu":
+        return {
+            "device": "cpu",
+            "gpu_name": "CPU 模式（未使用 GPU）",
+            "total_vram_mb": 0.0,
+            "current_vram_mb": 0.0,
+            "system_base_vram_mb": 0.0,
+            "per_model_vram_mb": 0.0,
+            "model_loaded": bool(model_loaded),
+            "gpu_util_by_threads": {},
+        }
+
+    gpu_name, total_vram_mb = _detect_gpu_hardware()
+    current_vram_mb = _query_current_dedicated_vram_mb()
+    if current_vram_mb is not None:
+        system_base_mb = max(0.0, round(current_vram_mb - (PER_MODEL_VRAM_MB if model_loaded else 0.0), 1))
+    else:
+        system_base_mb = DEFAULT_SYSTEM_BASE_VRAM_MB
+        current_vram_mb = system_base_mb + (PER_MODEL_VRAM_MB if model_loaded else 0.0)
+
+    return {
+        "device": str(resolved_device),
+        "gpu_name": gpu_name,
+        "total_vram_mb": total_vram_mb,
+        "current_vram_mb": current_vram_mb,
+        "system_base_vram_mb": system_base_mb,
+        "per_model_vram_mb": PER_MODEL_VRAM_MB,
+        "model_loaded": bool(model_loaded),
+        "gpu_util_by_threads": {str(k): v for k, v in GPU_UTIL_BY_THREADS.items()},
+    }
+
+
+def estimate_gpu_resources(
+    thread_count: int,
+    chapter_count: Optional[int] = None,
+    model_loaded: bool = False,
+    device: Optional[str] = None,
+) -> Dict[str, Any]:
+    """根据线程数（并发模型实例数）估算 GPU 显存占用与 GPU 使用率。"""
+    profile = get_gpu_resource_profile(model_loaded=model_loaded, device=device)
+    req_threads = max(1, int(thread_count or 1))
+    effective_models = min(req_threads, max(1, int(chapter_count))) if chapter_count and chapter_count > 0 else req_threads
+
+    if profile["device"] == "cpu":
+        return {
+            **profile,
+            "requested_threads": req_threads,
+            "effective_models": effective_models,
+            "models_vram_mb": 0.0,
+            "total_estimated_vram_mb": 0.0,
+            "vram_usage_percent": 0.0,
+            "estimated_gpu_util_percent": 0,
+            "recommended_max_threads": req_threads,
+        }
+
+    per_model = float(profile["per_model_vram_mb"])
+    sys_base = float(profile["system_base_vram_mb"])
+    total_vram = float(profile["total_vram_mb"])
+    models_vram_mb = round(effective_models * per_model, 1)
+    total_estimated_vram_mb = round(sys_base + models_vram_mb, 1)
+    vram_pct = round(min(100.0, (total_estimated_vram_mb / total_vram) * 100.0), 1) if total_vram > 0 else 0.0
+
+    if effective_models in GPU_UTIL_BY_THREADS:
+        util_pct = GPU_UTIL_BY_THREADS[effective_models]
+    else:
+        util_pct = 99
+
+    rec_max = int(max(1, (total_vram * 0.90 - sys_base) // per_model)) if total_vram > 0 else 4
+    return {
+        **profile,
+        "requested_threads": req_threads,
+        "effective_models": effective_models,
+        "models_vram_mb": models_vram_mb,
+        "total_estimated_vram_mb": total_estimated_vram_mb,
+        "vram_usage_percent": vram_pct,
+        "estimated_gpu_util_percent": util_pct,
+        "recommended_max_threads": max(1, rec_max),
+    }
+
+
+def _tts_worker_process_main(
+    worker_id: int,
+    novel_name: str,
+    req_queue,
+    resp_queue,
+    log_queue,
+    mp_cancel_event,
+) -> None:
+    """独立工作进程：加载专属 LuxTTS-ONNX 实例，真正并发合成章节音频。
+
+    每个子进程拥有完全隔离的 DirectML D3D12 设备上下文，彻底规避同进程多线程
+    调用 DmlExecutionProvider 触发的 887A0005 设备移除错误。
+    """
+    global _worker_log_sink
+
+    def _sink(level: str, msg: str) -> None:
+        try:
+            log_queue.put((worker_id, level, msg))
+        except Exception:
+            pass
+
+    _worker_log_sink = _sink
+    model = None
+    role_list: List[Dict[str, Any]] = []
+    try:
+        model = create_luxtts_model(verbose=False)
+        log("独立工作进程就绪（按需编码并缓存角色音色）")
+        resp_queue.put(("ready", True, None))
+    except Exception as exc:
+        log_error(f"模型加载失败: {exc}")
+        resp_queue.put(("ready", False, str(exc)))
+        close_luxtts_model(model)
+        return
+
+    try:
+        while not mp_cancel_event.is_set():
+            try:
+                item = req_queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+
+            chapter_index, total_chapters, novel_id, item_novel_name, chapter_name, parsed_list = item
+            if mp_cancel_event.is_set():
+                resp_queue.put((
+                    "done",
+                    {
+                        "success": False,
+                        "chapter_index": chapter_index,
+                        "chapter": chapter_name,
+                        "novel_id": novel_id,
+                        "thread_id": worker_id,
+                        "cancelled": True,
+                    },
+                ))
+                break
+
+            try:
+                ok = asyncio.run(
+                    generate_chapter_audio(
+                        parsed_list,
+                        role_list,
+                        item_novel_name,
+                        novel_id,
+                        model,
+                        cancel_event=mp_cancel_event,
+                    )
+                )
+                resp_queue.put((
+                    "done",
+                    {
+                        "success": bool(ok),
+                        "chapter_index": chapter_index,
+                        "chapter": chapter_name,
+                        "novel_id": novel_id,
+                        "thread_id": worker_id,
+                        "cancelled": bool(mp_cancel_event.is_set()),
+                    },
+                ))
+            except Exception as exc:
+                log_error(f"章节合成异常 (novel_id={novel_id}): {exc}")
+                resp_queue.put((
+                    "done",
+                    {
+                        "success": False,
+                        "chapter_index": chapter_index,
+                        "chapter": chapter_name,
+                        "novel_id": novel_id,
+                        "thread_id": worker_id,
+                        "error": str(exc),
+                        "cancelled": bool(mp_cancel_event.is_set()),
+                    },
+                ))
+    finally:
+        close_luxtts_model(model)
+        _worker_log_sink = None
+
+
+def _wait_queue_item(q, cancel_event=None, proc=None, timeout_step: float = 0.25):
+    """在线程中轮询队列，同时响应取消事件与子进程意外退出，避免永久阻塞。"""
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                return q.get_nowait()
+            except queue.Empty:
+                return None
+        try:
+            return q.get(timeout=timeout_step)
+        except queue.Empty:
+            if proc is not None and not proc.is_alive():
+                try:
+                    return q.get_nowait()
+                except queue.Empty:
+                    return ("crashed", f"工作进程异常退出 (exitcode={proc.exitcode})")
+
+
+async def run_multithread_chapters(
+    novel_items: List[Dict[str, Any]],
+    novel_name: str,
+    thread_count: int,
+    base_server=None,
+    base_role_list: Optional[List[Dict[str, Any]]] = None,
+    cancel_event=None,
+    parse_chapter_fn: Optional[Callable[[Any], List[Dict[str, Any]]]] = None,
+    on_log: Optional[Callable[[str], Awaitable[None]]] = None,
+    on_chapter_done: Optional[Callable[[Dict[str, Any], Any], Awaitable[None]]] = None,
+) -> Dict[str, Any]:
+    """真正的多模型并发章节合成调度器（几个有效线程就运行几个独立 LuxTTS 模型）。
+
+    - thread_count == 1 且已有 base_server 时：复用主进程模型，零额外显存开销；
+    - thread_count > 1 时：槽位 1 复用主进程 base_server（如有），其余槽位各自启动独立子进程
+      并加载专属 LuxTTS-ONNX 实例，从而在 DirectML GPU 上实现真正并行推理。
+    - 文本解析/角色自动绑定（含写库）与章节状态更新均在主进程加锁串行完成，防止 SQLite 写冲突。
+    """
+    total_count = len(novel_items)
+    if total_count == 0:
+        return {"success_count": 0, "fail_count": 0, "completed_chapters": [], "active_models": 0}
+
+    req_threads = max(1, int(thread_count or 1))
+    active_models = min(req_threads, total_count)
+
+    async def _emit(msg: str) -> None:
+        print(msg)
+        log(msg)
+        if on_log is not None:
+            await on_log(msg)
+
+    has_base = base_server is not None and base_server != ""
+    main_slot_id = 1 if has_base else None
+    child_slot_ids = list(range(2, active_models + 1)) if has_base else list(range(1, active_models + 1))
+
+    if has_base and base_role_list is None:
+        base_role_list = await load_role_audio(novel_name, base_server)
+
+    await _emit(
+        f"🚀 并发引擎配置：请求线程数={req_threads}，待合成章节={total_count}，实际并发模型数={active_models}"
+        + (f"（主进程模型×1 + 独立子进程模型×{len(child_slot_ids)}）" if child_slot_ids else "（单模型复用主进程）")
+    )
+
+    task_queue: queue.Queue = queue.Queue()
+    for item in novel_items:
+        task_queue.put(item)
+
+    parse_lock = asyncio.Lock()
+    done_lock = asyncio.Lock()
+    completed_chapters: List[Dict[str, Any]] = []
+    success_count = 0
+    fail_count = 0
+
+    ctx = multiprocessing.get_context("spawn") if child_slot_ids else None
+    mp_cancel_event = ctx.Event() if ctx is not None else None
+    mp_log_queue = ctx.Queue() if ctx is not None else None
+    children: Dict[int, Dict[str, Any]] = {}
+    stop_drainer = asyncio.Event()
+
+    async def _forward_child_logs() -> None:
+        while not stop_drainer.is_set() or (mp_log_queue is not None and not mp_log_queue.empty()):
+            if mp_cancel_event is not None and cancel_event is not None and cancel_event.is_set():
+                mp_cancel_event.set()
+            drained = 0
+            while mp_log_queue is not None and drained < 64:
+                try:
+                    wid, level, msg = mp_log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                drained += 1
+                formatted = f"[线程-{wid}] {msg}"
+                print(formatted)
+                if level == "error":
+                    _raw_log_error(formatted)
+                else:
+                    _raw_log(formatted)
+                if on_log is not None:
+                    await on_log(formatted)
+            if stop_drainer.is_set():
+                break
+            await asyncio.sleep(0.05)
+
+    for wid in child_slot_ids:
+        req_q = ctx.Queue()
+        resp_q = ctx.Queue()
+        proc = ctx.Process(
+            target=_tts_worker_process_main,
+            args=(wid, novel_name, req_q, resp_q, mp_log_queue, mp_cancel_event),
+            daemon=True,
+        )
+        proc.start()
+        children[wid] = {"proc": proc, "req_q": req_q, "resp_q": resp_q}
+
+    drainer_task = asyncio.create_task(_forward_child_logs()) if child_slot_ids else None
+
+    async def _prepare_chapter(novel_obj):
+        if parse_chapter_fn is not None:
+            async with parse_lock:
+                return parse_chapter_fn(novel_obj)
+        from parse_text import parse_novel_data_bind_role_audio
+        async with parse_lock:
+            return parse_novel_data_bind_role_audio(
+                novel_obj.section_data_json,
+                novel_obj.after_analysis_data_json,
+                novel_obj.novel_name,
+            )
+
+    async def _handle_result(res: Dict[str, Any], novel_obj) -> None:
+        nonlocal success_count, fail_count
+        async with done_lock:
+            completed_chapters.append(res)
+            if res.get("success"):
+                success_count += 1
+            else:
+                fail_count += 1
+            if on_chapter_done is not None:
+                await on_chapter_done(res, novel_obj)
+            progress = f"进度: {len(completed_chapters)}/{total_count} ({len(completed_chapters) * 100 // total_count}%)"
+            remaining = task_queue.qsize()
+            await _emit(f"📈 任务进度更新: {progress}, 剩余待执行: {remaining} 个任务")
+
+    async def _main_slot_worker(thread_id: int) -> None:
+        await _emit(f"[线程-{thread_id}] 🟢 启动主进程模型工作线程-{thread_id}")
+        while not (cancel_event is not None and cancel_event.is_set()):
+            try:
+                item = task_queue.get_nowait()
+            except queue.Empty:
+                await _emit(f"[线程-{thread_id}] 🔚 队列为空，线程退出")
+                break
+            novel = item["novel"]
+            ch_idx = item["index"]
+            ch_total = item["total"]
+            item_novel_name = (getattr(novel, "novel_name", None) or novel_name or "").strip()
+            ch_name = novel.chapter_names if novel.chapter_names else f"章节{novel.id}"
+            await _emit(f"[线程-{thread_id}] 📋 领取任务: 第 {ch_idx}/{ch_total} 章 - [{item_novel_name}] {ch_name}")
+            try:
+                parsed = await _prepare_chapter(novel)
+                if cancel_event is not None and cancel_event.is_set():
+                    res = {
+                        "success": False, "chapter_index": ch_idx, "chapter": ch_name,
+                        "novel_id": novel.id, "thread_id": thread_id, "cancelled": True,
+                    }
+                    await _handle_result(res, novel)
+                    break
+                await _emit(f"[线程-{thread_id}] 🔊 正在生成音频: 第 {ch_idx}/{ch_total} 章 - [{item_novel_name}] {ch_name}")
+                flag = await generate_chapter_audio(
+                    parsed, base_role_list, item_novel_name, novel.id, base_server, cancel_event=cancel_event
+                )
+                cancelled = bool(cancel_event is not None and cancel_event.is_set())
+                if flag and not cancelled:
+                    await _emit(f"[线程-{thread_id}] ✅ 完成: 第 {ch_idx}/{ch_total} 章 - {ch_name}")
+                elif cancelled:
+                    await _emit(f"[线程-{thread_id}] ⏹️ 已取消: 第 {ch_idx}/{ch_total} 章 - {ch_name}")
+                else:
+                    await _emit(f"[线程-{thread_id}] ❌ 失败: 第 {ch_idx}/{ch_total} 章 - {ch_name}")
+                res = {
+                    "success": bool(flag and not cancelled),
+                    "chapter_index": ch_idx,
+                    "chapter": ch_name,
+                    "novel_id": novel.id,
+                    "thread_id": thread_id,
+                    "cancelled": cancelled,
+                }
+            except Exception as exc:
+                await _emit(f"[线程-{thread_id}] ❌ 出错: 第 {ch_idx}/{ch_total} 章 - {ch_name}, 错误: {exc}")
+                log_error(f"[线程-{thread_id}] 出错: {exc}")
+                res = {
+                    "success": False,
+                    "chapter_index": ch_idx,
+                    "chapter": ch_name,
+                    "novel_id": novel.id,
+                    "thread_id": thread_id,
+                    "error": str(exc),
+                }
+            finally:
+                task_queue.task_done()
+            await _handle_result(res, novel)
+
+    async def _child_slot_worker(thread_id: int) -> None:
+        state = children[thread_id]
+        proc = state["proc"]
+        req_q = state["req_q"]
+        resp_q = state["resp_q"]
+        await _emit(f"[线程-{thread_id}] 🟢 正在加载独立 LuxTTS-ONNX 模型进程...")
+        ready_msg = await asyncio.to_thread(_wait_queue_item, resp_q, cancel_event, proc)
+        if not ready_msg or ready_msg[0] != "ready" or not ready_msg[1]:
+            err = ready_msg[2] if ready_msg and len(ready_msg) > 2 else str(ready_msg)
+            await _emit(f"[线程-{thread_id}] ❌ 独立模型进程初始化失败，线程退出: {err}")
+            return
+        await _emit(f"[线程-{thread_id}] ✅ 独立模型进程就绪，开始领取章节任务")
+
+        while not (cancel_event is not None and cancel_event.is_set()):
+            try:
+                item = task_queue.get_nowait()
+            except queue.Empty:
+                await _emit(f"[线程-{thread_id}] 🔚 队列为空，线程退出")
+                break
+            novel = item["novel"]
+            ch_idx = item["index"]
+            ch_total = item["total"]
+            item_novel_name = (getattr(novel, "novel_name", None) or novel_name or "").strip()
+            ch_name = novel.chapter_names if novel.chapter_names else f"章节{novel.id}"
+            await _emit(f"[线程-{thread_id}] 📋 领取任务: 第 {ch_idx}/{ch_total} 章 - [{item_novel_name}] {ch_name}")
+            try:
+                parsed = await _prepare_chapter(novel)
+                if cancel_event is not None and cancel_event.is_set():
+                    res = {
+                        "success": False, "chapter_index": ch_idx, "chapter": ch_name,
+                        "novel_id": novel.id, "thread_id": thread_id, "cancelled": True,
+                    }
+                    await _handle_result(res, novel)
+                    break
+                await _emit(f"[线程-{thread_id}] 🔊 正在生成音频: 第 {ch_idx}/{ch_total} 章 - [{item_novel_name}] {ch_name}")
+                req_q.put((ch_idx, ch_total, novel.id, item_novel_name, ch_name, parsed))
+                done_msg = await asyncio.to_thread(_wait_queue_item, resp_q, cancel_event, proc)
+                if done_msg is None:
+                    res = {
+                        "success": False, "chapter_index": ch_idx, "chapter": ch_name,
+                        "novel_id": novel.id, "thread_id": thread_id, "cancelled": True,
+                    }
+                elif done_msg[0] == "done":
+                    res = done_msg[1]
+                    if res.get("success"):
+                        await _emit(f"[线程-{thread_id}] ✅ 完成: 第 {ch_idx}/{ch_total} 章 - {ch_name}")
+                    elif res.get("cancelled"):
+                        await _emit(f"[线程-{thread_id}] ⏹️ 已取消: 第 {ch_idx}/{ch_total} 章 - {ch_name}")
+                    else:
+                        await _emit(f"[线程-{thread_id}] ❌ 失败: 第 {ch_idx}/{ch_total} 章 - {ch_name}")
+                else:
+                    err = done_msg[1] if len(done_msg) > 1 else "未知进程错误"
+                    await _emit(f"[线程-{thread_id}] ❌ 子进程异常: {err}")
+                    res = {
+                        "success": False, "chapter_index": ch_idx, "chapter": ch_name,
+                        "novel_id": novel.id, "thread_id": thread_id, "error": err,
+                    }
+            except Exception as exc:
+                await _emit(f"[线程-{thread_id}] ❌ 出错: 第 {ch_idx}/{ch_total} 章 - {ch_name}, 错误: {exc}")
+                res = {
+                    "success": False, "chapter_index": ch_idx, "chapter": ch_name,
+                    "novel_id": novel.id, "thread_id": thread_id, "error": str(exc),
+                }
+            finally:
+                task_queue.task_done()
+            await _handle_result(res, novel)
+
+    try:
+        workers = []
+        if main_slot_id is not None:
+            workers.append(_main_slot_worker(main_slot_id))
+        for wid in child_slot_ids:
+            workers.append(_child_slot_worker(wid))
+        await asyncio.gather(*workers)
+    finally:
+        if mp_cancel_event is not None and cancel_event is not None and cancel_event.is_set():
+            mp_cancel_event.set()
+        for state in children.values():
+            try:
+                state["req_q"].put_nowait(None)
+            except Exception:
+                pass
+        for state in children.values():
+            proc = state["proc"]
+            await asyncio.to_thread(proc.join, 8.0)
+            if proc.is_alive():
+                proc.terminate()
+                await asyncio.to_thread(proc.join, 2.0)
+        if drainer_task is not None:
+            stop_drainer.set()
+            await drainer_task
+
+    return {
+        "success_count": success_count,
+        "fail_count": fail_count,
+        "completed_chapters": completed_chapters,
+        "active_models": active_models,
+    }
+
+
 if __name__ == '__main__':
     # folder_path = './audios'
     # role_name_list = get_folders(folder_path)

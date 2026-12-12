@@ -31,6 +31,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from bean.beans import Novel, Role, RoleAudio, get_db  # noqa: E402
 from generate_audio import (  # noqa: E402
+    SYNTH_T_SHIFT,
+    active_k_rms,
+    active_rms,
     close_luxtts_model,
     create_luxtts_model,
     generate_chapter_audio,
@@ -91,24 +94,33 @@ def summarize_sentences(sentences):
     }
 
 
-def active_rms(wav, sr, frame_ms=20.0):
-    """有声帧 RMS（与 generate_audio.active_rms 口径一致）。"""
-    if wav is None or len(wav) == 0:
+def _chapter_block_spread_db(data, sr):
+    """统计整章 200ms 活跃语音块的 K 加权响度 p95/p5 极差（衡量句内波动）。"""
+    from generate_audio import _fft_filter, _get_loudness_filters
+    fr = max(1, int(round(sr * 0.02)))
+    blk = 10
+    _, kw_h = _get_loudness_filters(sr)
+    # 分片滤波避免超长整章一次性大 FFT 内存/耗时过高
+    chunk_len = sr * 60
+    block_vals = []
+    for start in range(0, len(data), chunk_len):
+        kw = _fft_filter(data[start:start + chunk_len], kw_h)
+        nf = len(kw) // fr
+        if nf < blk:
+            continue
+        frms = np.sqrt(np.mean(kw[:nf * fr].reshape(nf, fr) ** 2, axis=1))
+        for i in range(nf // blk):
+            sub = frms[i * blk:(i + 1) * blk]
+            if np.sum(sub > 0.012) >= 7:
+                block_vals.append(float(np.sqrt(np.mean(np.square(sub)))))
+    if len(block_vals) < 2:
         return 0.0
-    frame = max(1, int(sr * frame_ms / 1000))
-    n = len(wav) // frame
-    if n <= 0:
-        return float(np.sqrt(np.mean(np.square(wav))))
-    frame_rms = np.sqrt(np.mean(np.square(wav[: n * frame].reshape(n, frame)), axis=1))
-    threshold = max(1e-4, 0.05 * float(frame_rms.max()))
-    voiced = frame_rms[frame_rms >= threshold]
-    if len(voiced) == 0:
-        return 0.0
-    return float(np.sqrt(np.mean(np.square(voiced))))
+    p5, p95 = np.percentile(block_vals, [5, 95])
+    return round(20.0 * float(np.log10(max(p95, 1e-9) / max(p5, 1e-9))), 2)
 
 
 def analyze_loudness(wav_path, sentences):
-    """按句子时长切分成品音频，统计音量一致性（用于确认“某几句小声”是否已修复）。"""
+    """按句子时长切分成品音频，统计音量一致性（含未加权 RMS、K 加权主观响度与句内 200ms 极差）。"""
     if not wav_path or not Path(wav_path).is_file():
         return {}
     data, sr = sf.read(wav_path, dtype="float32")
@@ -120,30 +132,46 @@ def analyze_loudness(wav_path, sentences):
         n = int(round(float(s.get("audio_seconds") or 0) * sr))
         seg = data[pos:pos + n]
         pos += n
-        rows.append({"index": s["index"], "voice": s.get("bind_audio_name") or "旁白",
-                     "duration": s.get("audio_seconds"), "rms": active_rms(seg, sr)})
+        rows.append({
+            "index": s["index"],
+            "voice": s.get("bind_audio_name") or "旁白",
+            "duration": s.get("audio_seconds"),
+            "rms": active_rms(seg, sr),
+            "k_rms": active_k_rms(seg, sr),
+        })
     rms_values = [r["rms"] for r in rows if r["rms"] > 0]
+    k_values = [r["k_rms"] for r in rows if r["k_rms"] > 0]
     if not rms_values:
         return {}
     median = float(np.median(rms_values))
+    k_median = float(np.median(k_values)) if k_values else 0.0
     per_voice = {}
     for r in rows:
-        per_voice.setdefault(r["voice"], []).append(r["rms"])
-    quietest = sorted([r for r in rows if r["rms"] > 0], key=lambda r: r["rms"])[:5]
+        per_voice.setdefault(r["voice"], []).append((r["rms"], r["k_rms"]))
+    quietest = sorted([r for r in rows if r["k_rms"] > 0], key=lambda r: r["k_rms"])[:5]
     return {
         "rms_median": round(median, 4),
         "rms_min": round(min(rms_values), 4),
         "rms_max": round(max(rms_values), 4),
         "spread_db": round(20 * float(np.log10(max(rms_values) / max(min(rms_values), 1e-9))), 2),
-        "quiet_sentence_count": sum(1 for v in rms_values if v < median * 0.6),
+        "k_rms_median": round(k_median, 4),
+        "k_rms_min": round(min(k_values), 4) if k_values else 0.0,
+        "k_rms_max": round(max(k_values), 4) if k_values else 0.0,
+        "k_spread_db": round(20 * float(np.log10(max(k_values) / max(min(k_values), 1e-9))), 2) if k_values else 0.0,
+        "block_200ms_p95_p5_db": _chapter_block_spread_db(data, sr),
+        "quiet_sentence_count": sum(1 for v in k_values if v < k_median * 0.6),
         "per_voice": {
-            k: {"sentences": len(v), "rms_mean": round(float(np.mean(v)), 4),
-                "relative_to_median": round(float(np.mean(v)) / median, 3)}
-            for k, v in sorted(per_voice.items(), key=lambda kv: -np.mean(kv[1]))
+            k: {
+                "sentences": len(v),
+                "rms_mean": round(float(np.mean([x[0] for x in v])), 4),
+                "k_rms_mean": round(float(np.mean([x[1] for x in v])), 4),
+                "relative_to_median": round(float(np.mean([x[1] for x in v])) / max(k_median, 1e-9), 3),
+            }
+            for k, v in sorted(per_voice.items(), key=lambda kv: -np.mean([x[1] for x in kv[1]]))
         },
         "quietest_sentences": [
             {"index": r["index"], "voice": r["voice"], "duration": r["duration"],
-             "rms": round(r["rms"], 4)}
+             "rms": round(r["rms"], 4), "k_rms": round(r["k_rms"], 4)}
             for r in quietest
         ],
     }
@@ -374,24 +402,25 @@ def build_markdown(report):
             f"| {c['chapter_title']} | {s['count']} | {s['rtf_mean']} | {s['rtf_p10']} | {s['rtf_p50']} | "
             f"{s['rtf_p90']} | {s['rtf_max']} | {s['audio_seconds_mean']}s |"
         )
-    lines += ["", "## 音量一致性（有声帧 RMS）", "",
-              "| 章节 | 中位数 | 最小 | 最大 | 极差(dB) | 偏小声句数(<60%中位数) |",
+    lines += ["", "## 音量一致性（K 加权主观响度 / 有声帧 RMS）", "",
+              "| 章节 | K-RMS 中位数 | K-RMS 极差(dB) | 句内 200ms P95/P5(dB) | 原始 RMS 极差(dB) | 偏小声句数(<60%中位数) |",
               "|---|---:|---:|---:|---:|---:|"]
     for c in report["chapters"]:
         l = c.get("loudness") or {}
         if not l:
             continue
         lines.append(
-            f"| {c['chapter_title']} | {l['rms_median']} | {l['rms_min']} | {l['rms_max']} | "
+            f"| {c['chapter_title']} | {l.get('k_rms_median', l['rms_median'])} | "
+            f"{l.get('k_spread_db', l['spread_db'])} | {l.get('block_200ms_p95_p5_db', '-')} | "
             f"{l['spread_db']} | {l['quiet_sentence_count']} |"
         )
-    lines += ["", "| 章节 | 音色 | 句数 | 平均 RMS | 相对中位数 |", "|---|---|---:|---:|---:|"]
+    lines += ["", "| 章节 | 音色 | 句数 | 平均 K-RMS | 平均 RMS | 相对中位数 |", "|---|---|---:|---:|---:|---:|"]
     for c in report["chapters"]:
         l = c.get("loudness") or {}
         for voice, v in (l.get("per_voice") or {}).items():
             lines.append(
-                f"| {c['chapter_title']} | {voice} | {v['sentences']} | {v['rms_mean']} | "
-                f"{v['relative_to_median']:.2f}x |"
+                f"| {c['chapter_title']} | {voice} | {v['sentences']} | {v.get('k_rms_mean', v['rms_mean'])} | "
+                f"{v['rms_mean']} | {v['relative_to_median']:.2f}x |"
             )
     lines += ["", "## 每章最慢的 10 句", ""]
     for c in report["chapters"]:
@@ -437,7 +466,8 @@ def parse_args(argv=None):
     parser.add_argument("--start", type=int, default=0, help="从第几章开始（0 表示第一章）")
     parser.add_argument("--steps", type=int, default=None,
                         help="ODE 采样步数，默认取 config 的 inference_steps")
-    parser.add_argument("--t-shift", dest="t_shift", type=float, default=0.9, help="t_shift（默认 0.9）")
+    parser.add_argument("--t-shift", dest="t_shift", type=float, default=None,
+                        help=f"t_shift（默认取 config 的 tts_t_shift 或 {SYNTH_T_SHIFT}）")
     parser.add_argument("--speed", type=float, default=None,
                         help="语速，默认取 config 的 speech_speed")
     parser.add_argument("--device", default=None, help="推理设备，默认取 config 的 tts_device（dml）")
@@ -447,6 +477,9 @@ def parse_args(argv=None):
 
     if args.steps is None:
         args.steps = int(load_config(CONFIG_PATH, "inference_steps") or 4)
+    if args.t_shift is None:
+        t_shift_cfg = load_config(CONFIG_PATH, "tts_t_shift")
+        args.t_shift = float(t_shift_cfg) if t_shift_cfg is not None else SYNTH_T_SHIFT
     if args.speed is None:
         args.speed = float(load_config(CONFIG_PATH, "speech_speed") or 0.9)
     return args

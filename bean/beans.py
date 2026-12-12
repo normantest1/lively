@@ -79,6 +79,8 @@ class ScheduledTask(BaseModel):
     novel_name = CharField(max_length=100, verbose_name="小说名称")
     chapter_count = IntegerField(verbose_name="章节数量")
     thread_count = IntegerField(default=4, verbose_name="线程数量")
+    generate_all = BooleanField(default=False, verbose_name="按导入顺序批量生成")
+    auto_shutdown = BooleanField(default=False, verbose_name="完成后自动关机")
     is_active = BooleanField(default=True, verbose_name="是否启用")
     create_time = DateTimeField(default=datetime.datetime.now, verbose_name="创建时间")
     update_time = DateTimeField(default=datetime.datetime.now, verbose_name="更新时间")
@@ -102,5 +104,20 @@ class WatchdogTask(BaseModel):
         table_name = 'watchdog_tasks'
 
 db.create_tables([Novel,Role,NovelName,RoleAudio,ScheduledTask,WatchdogTask])
+
+
+def _ensure_scheduled_task_columns():
+    """兼容已有 SQLite 数据库，按需补充 scheduled_tasks 新增列。"""
+    cursor = db.execute_sql("PRAGMA table_info(scheduled_tasks)")
+    existing_cols = {row[1] for row in cursor.fetchall()}
+    if "auto_shutdown" not in existing_cols:
+        db.execute_sql("ALTER TABLE scheduled_tasks ADD COLUMN auto_shutdown INTEGER DEFAULT 0")
+    if "generate_all" not in existing_cols:
+        db.execute_sql("ALTER TABLE scheduled_tasks ADD COLUMN generate_all INTEGER DEFAULT 0")
+
+
+_ensure_scheduled_task_columns()
+
+
 def get_db():
     return db

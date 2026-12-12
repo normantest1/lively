@@ -23,6 +23,9 @@ from generate_audio import (
     generate_chapter_audio,
     create_luxtts_model,
     close_luxtts_model,
+    run_multithread_chapters,
+    get_gpu_resource_profile,
+    estimate_gpu_resources,
 )
 from parse_text import async_parse_text, parse_novel_data_bind_role_audio
 from utils.common import split_novel_text_by_content_list
@@ -50,6 +53,12 @@ from scheduler_tasks import (
     clear_task_logs
 )
 from utils.config import load_config
+from utils.system import (
+    schedule_system_shutdown,
+    get_shutdown_status,
+    cancel_system_shutdown,
+    confirm_immediate_shutdown,
+)
 
 db = get_db()
 
@@ -304,6 +313,13 @@ async def restore_watchdog_tasks():
 
         # 实际执行恢复任务
         try:
+            db_task = ScheduledTask.select().where(ScheduledTask.job_id == task.job_id).first()
+            task_auto_shutdown = bool(getattr(db_task, 'auto_shutdown', False)) if db_task else False
+            task_generate_all = (
+                bool(getattr(db_task, 'generate_all', False))
+                if db_task
+                else (task.job_id == 'watchdog_all' and not (task.novel_name or '').strip())
+            )
             loop = asyncio.get_event_loop()
             loop.create_task(execute_watchdog_task(
                 job_id=task.job_id,
@@ -312,9 +328,11 @@ async def restore_watchdog_tasks():
                 thread_count=task.thread_count,
                 log_callback=None,
                 is_recovery=True,
-                existing_completed=task.completed_chapters
+                existing_completed=task.completed_chapters,
+                auto_shutdown=task_auto_shutdown,
+                generate_all=task_generate_all
             ))
-            log(f"🐕 已启动恢复任务: job_id={task.job_id}, 剩余 {remaining_chapters} 章 (已完成 {task.completed_chapters} 章)")
+            log(f"🐕 已启动恢复任务: job_id={task.job_id}, 剩余 {remaining_chapters} 章 (已完成 {task.completed_chapters} 章, generate_all={task_generate_all}, auto_shutdown={task_auto_shutdown})")
         except Exception as e:
             log_error(f"❌ 恢复看门狗任务失败: {e}")
 
@@ -702,10 +720,13 @@ def batch_update_novels_state(request: BatchUpdateStateRequest):
 
 
 @app.get("/api/novel/max-chapter-count")
-def get_max_chapter_count(novel_name: str = Query(..., description="小说名称")):
-    """获取指定小说在current_state=2时的最大章节数"""
+def get_max_chapter_count(novel_name: Optional[str] = Query(default=None, description="小说名称（为空时统计全部待生成章节数）")):
+    """获取指定小说或全部小说在current_state=2时的最大章节数"""
     try:
-        max_count = Novel.select().where((Novel.novel_name == novel_name) & (Novel.current_state == 2)).count()
+        if novel_name:
+            max_count = Novel.select().where((Novel.novel_name == novel_name) & (Novel.current_state == 2)).count()
+        else:
+            max_count = Novel.select().where(Novel.current_state == 2).count()
 
         return max_count
     except Exception as e:
@@ -716,10 +737,13 @@ def get_max_chapter_count(novel_name: str = Query(..., description="小说名称
 
 
 @app.get("/api/novel/pending-parse-count")
-def get_pending_parse_count(novel_name: str = Query(..., description="小说名称")):
-    """获取指定小说在current_state=1（待解析）时的章节数"""
+def get_pending_parse_count(novel_name: Optional[str] = Query(default=None, description="小说名称（为空时统计全部待解析章节数）")):
+    """获取指定小说或全部小说在current_state=1（待解析）时的章节数"""
     try:
-        count = Novel.select().where((Novel.novel_name == novel_name) & (Novel.current_state == 1)).count()
+        if novel_name:
+            count = Novel.select().where((Novel.novel_name == novel_name) & (Novel.current_state == 1)).count()
+        else:
+            count = Novel.select().where(Novel.current_state == 1).count()
 
         return count
     except Exception as e:
@@ -730,30 +754,43 @@ def get_pending_parse_count(novel_name: str = Query(..., description="小说名�
 
 
 @app.post("/api/novels/batch-generate")
-async def batch_generate_novel(novel_name: str, chapter_count: int, thread_count: int = 2):
+async def batch_generate_novel(
+    novel_name: Optional[str] = Query(default=None, description="小说名称（为空或开启generate_all时按导入顺序批量生成）"),
+    chapter_count: int = Query(..., ge=1, description="章节数"),
+    thread_count: int = Query(default=2, ge=1, description="线程数"),
+    generate_all: bool = Query(default=False, description="是否按导入顺序批量生成"),
+    auto_shutdown: bool = Query(default=False, description="任务完成后是否自动关机"),
+):
     """批量生成小说音频 - 多线程队列模式
 
     参数：
-    - novel_name: 小说名称
+    - novel_name: 小说名称（为空或 generate_all=True 时按导入顺序批量生成）
     - chapter_count: 生成的章节数
     - thread_count: 线程数
+    - generate_all: 是否按导入顺序批量生成
+    - auto_shutdown: 完成后是否自动关机
 
     功能：
     1. 接收参数并打印
     2. 实时发送日志到前端
     3. 使用多线程队列模式并发生成音频
     """
+    target_novel_name = None if (generate_all or not (novel_name or "").strip()) else novel_name.strip()
+    mode_label = "按导入顺序批量生成（按创建时间升序）" if target_novel_name is None else f"指定小说: {target_novel_name}"
+
     print("=" * 80)
     print("🎯 批量生成任务开始")
     print("=" * 80)
     log("=" * 80)
     log("🎯 批量生成任务开始")
-    print(f"📖 小说名称: {novel_name}")
-    log(f"📖 小说名称: {novel_name}")
+    print(f"📖 生成模式: {mode_label}")
+    log(f"📖 生成模式: {mode_label}")
     print(f"📑 总章节数: {chapter_count}")
     log(f"📑 总章节数: {chapter_count}")
     print(f"🧵 线程数: {thread_count}")
     log(f"🧵 线程数: {thread_count}")
+    print(f"🔌 完成后自动关机: {auto_shutdown}")
+    log(f"🔌 完成后自动关机: {auto_shutdown}")
     print("=" * 80)
     log("=" * 80)
 
@@ -766,13 +803,10 @@ async def batch_generate_novel(novel_name: str, chapter_count: int, thread_count
             log(f"发送日志到前端失败: {e}")
             log_error(f"发送日志到前端失败: {str(e)}")
 
-    import queue
-    import asyncio
-    
     await log_to_frontend("=" * 60)
     await log_to_frontend("🎯 批量生成任务开始")
     await log_to_frontend("=" * 60)
-    await log_to_frontend(f"📖 小说名称: {novel_name}")
+    await log_to_frontend(f"📖 生成模式: {mode_label}")
     await log_to_frontend(f"📑 总章节数: {chapter_count}")
     await log_to_frontend(f"🧵 线程数: {thread_count}")
     await log_to_frontend("=" * 60)
@@ -782,10 +816,15 @@ async def batch_generate_novel(novel_name: str, chapter_count: int, thread_count
         log("🔍 查询数据库获取待生成的章节...")
         await log_to_frontend("🔍 正在查询数据库...")
         
-        novels = Novel.select().where(
-            Novel.novel_name == novel_name, 
-            Novel.current_state == 2
-        ).limit(chapter_count)
+        if target_novel_name is not None:
+            novels = Novel.select().where(
+                Novel.novel_name == target_novel_name,
+                Novel.current_state == 2
+            ).limit(chapter_count)
+        else:
+            novels = Novel.select().where(
+                Novel.current_state == 2
+            ).order_by(Novel.create_time.asc(), Novel.id.asc()).limit(chapter_count)
         
         novel_list = list(novels)
         total_count = len(novel_list)
@@ -797,170 +836,75 @@ async def batch_generate_novel(novel_name: str, chapter_count: int, thread_count
         if total_count == 0:
             print("⚠️ 没有找到待生成的章节，任务结束")
             log("⚠️ 没有找到待生成的章节，任务结束")
+            if auto_shutdown:
+                log("⏭️ 无待生成章节，跳过自动关机")
             await log_to_frontend("⚠️ 没有找到待生成的章节，任务结束")
             return {
                 "message": "没有找到待生成的章节",
-                "novel_name": novel_name,
+                "novel_name": target_novel_name or "",
+                "generate_all": target_novel_name is None,
                 "chapter_count": 0,
+                "auto_shutdown": auto_shutdown,
+                "shutdown_triggered": False,
                 "status": "warning"
             }
-        
-        print("🎭 正在加载角色音频列表...")
-        log("🎭 正在加载角色音频列表...")
-        await log_to_frontend("🎭 正在加载角色音频列表...")
-        
-        load_role_list = await load_role_audio(novel_name, server)
-        print(f"🎭 角色音频列表加载完成，共 {len(load_role_list)} 个角色")
-        log(f"🎭 角色音频列表加载完成，共 {len(load_role_list)} 个角色")
-        await log_to_frontend(f"🎭 角色音频列表加载完成，共 {len(load_role_list)} 个角色")
+
+        base_server = server if server != "" else None
+        load_role_list = None
+        if base_server is not None:
+            print("🎭 正在加载角色音频列表...")
+            log("🎭 正在加载角色音频列表...")
+            await log_to_frontend("🎭 正在加载角色音频列表...")
+
+            load_role_list = await load_role_audio(target_novel_name or "", base_server)
+            print(f"🎭 角色音频列表加载完成，共 {len(load_role_list)} 个角色")
+            log(f"🎭 角色音频列表加载完成，共 {len(load_role_list)} 个角色")
+            await log_to_frontend(f"🎭 角色音频列表加载完成，共 {len(load_role_list)} 个角色")
         
         print("=" * 80)
-        print("🎬 开始多线程生成音频任务")
-        print(f"   📖 小说名: {novel_name}")
+        print("🎬 开始多模型并发生成音频任务")
+        print(f"   📖 生成模式: {mode_label}")
         print(f"   📑 总章节数: {total_count}")
-        print(f"   🧵 线程数: {thread_count}")
+        print(f"   🧵 线程数（并发模型数）: {min(max(1, thread_count), total_count)}")
         print("=" * 80)
         
         await log_to_frontend("=" * 60)
-        await log_to_frontend("🎬 开始多线程生成音频任务")
-        await log_to_frontend(f"   📖 小说名: {novel_name}")
+        await log_to_frontend("🎬 开始多模型并发生成音频任务")
+        await log_to_frontend(f"   📖 生成模式: {mode_label}")
         await log_to_frontend(f"   📑 总章节数: {total_count}")
-        await log_to_frontend(f"   🧵 线程数: {thread_count}")
+        await log_to_frontend(f"   🧵 线程数（并发模型数）: {min(max(1, thread_count), total_count)}")
         await log_to_frontend("=" * 60)
-        
-        success_count = 0
-        fail_count = 0
-        completed_chapters = []
-        
-        task_queue = queue.Queue()
-        for idx, novel in enumerate(novel_list, 1):
-            task_queue.put({
-                "novel": novel,
-                "index": idx,
-                "total": total_count
-            })
-        
-        print(f"📋 任务队列初始化完成: {task_queue.qsize()} 个任务进入队列")
-        log(f"📋 任务队列初始化完成: {task_queue.qsize()} 个任务进入队列")
-        await log_to_frontend(f"📋 任务队列初始化完成: {task_queue.qsize()} 个任务进入队列")
-        await log_to_frontend(f"🧵 初始状态: {min(thread_count, total_count)} 个线程开始执行，其余 {max(0, total_count - thread_count)} 个任务等待")
-        
-        async def execute_single_chapter_batch(thread_id, novel_data):
-            """执行单个章节的音频生成"""
-            nonlocal success_count, fail_count
-            
-            novel = novel_data["novel"]
-            chapter_index = novel_data["index"]
-            total_chapters = novel_data["total"]
-            
-            chapter_name = novel.chapter_names if novel.chapter_names else f"章节{novel.id}"
-            
-            print(f"[线程-{thread_id}] 📋 领取任务: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-            log(f"[线程-{thread_id}] 📋 领取任务: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-            await log_to_frontend(f"[线程-{thread_id}] 📋 领取任务: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-            
-            try:
-                print(f"[线程-{thread_id}] ⏳ 开始处理: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                log(f"[线程-{thread_id}] ⏳ 开始处理: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                await log_to_frontend(f"[线程-{thread_id}] ⏳ 开始处理: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                
-                chapter_parse_obj_list = parse_novel_data_bind_role_audio(
-                    novel.section_data_json,
-                    novel.after_analysis_data_json,
-                    novel.novel_name
-                )
-                
-                print(f"[线程-{thread_id}] 🔊 正在生成音频: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                log(f"[线程-{thread_id}] 🔊 正在生成音频: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                await log_to_frontend(f"[线程-{thread_id}] 🔊 正在生成音频: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                
-                flag = await generate_chapter_audio(
-                    chapter_parse_obj_list,
-                    load_role_list,
-                    novel_name,
-                    novel.id,
-                    server
-                )
-                
-                if flag:
-                    print(f"[线程-{thread_id}] ✅ 完成: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                    log(f"[线程-{thread_id}] ✅ 完成: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                    await log_to_frontend(f"[线程-{thread_id}] ✅ 完成: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                    
-                    novel.current_state = 3
-                    novel.save()
-                    return {
-                        "success": True, 
-                        "chapter_index": chapter_index,
-                        "chapter": chapter_name, 
-                        "novel_id": novel.id,
-                        "thread_id": thread_id
-                    }
-                else:
-                    print(f"[线程-{thread_id}] ❌ 失败: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                    log(f"[线程-{thread_id}] ❌ 失败: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                    await log_to_frontend(f"[线程-{thread_id}] ❌ 失败: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}")
-                    return {
-                        "success": False, 
-                        "chapter_index": chapter_index,
-                        "chapter": chapter_name, 
-                        "novel_id": novel.id,
-                        "thread_id": thread_id
-                    }
-            except Exception as e:
-                print(f"[线程-{thread_id}] ❌ 出错: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}, 错误: {e}")
-                log(f"[线程-{thread_id}] ❌ 出错: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}, 错误: {e}")
-                log_error(f"[线程-{thread_id}] ❌ 出错: {str(e)}")
-                await log_to_frontend(f"[线程-{thread_id}] ❌ 出错: 第 {chapter_index}/{total_chapters} 章 - {chapter_name}, 错误: {e}")
-                return {
-                    "success": False, 
-                    "chapter_index": chapter_index,
-                    "chapter": chapter_name, 
-                    "error": str(e),
-                    "thread_id": thread_id
-                }
-        
-        async def worker_task(thread_id):
-            """工作线程任务：从队列获取任务并执行"""
-            nonlocal success_count, fail_count
-            
-            print(f"[线程-{thread_id}] 🟢 启动工作线程-{thread_id}")
-            log(f"[线程-{thread_id}] 🟢 启动工作线程-{thread_id}")
-            await log_to_frontend(f"[线程-{thread_id}] 🟢 启动工作线程-{thread_id}")
-            
-            while True:
-                try:
-                    task_data = task_queue.get_nowait()
-                except queue.Empty:
-                    print(f"[线程-{thread_id}] 🔚 队列为空，线程退出")
-                    log(f"[线程-{thread_id}] 🔚 队列为空，线程退出")
-                    await log_to_frontend(f"[线程-{thread_id}] 🔚 队列为空，线程退出")
-                    break
-                
-                result = await execute_single_chapter_batch(thread_id, task_data)
-                
-                completed_chapters.append(result)
-                if result["success"]:
-                    success_count += 1
-                else:
-                    fail_count += 1
-                
-                task_queue.task_done()
-                
-                progress = f"进度: {len(completed_chapters)}/{total_count} ({len(completed_chapters)*100//total_count}%)"
-                remaining = task_queue.qsize()
-                print(f"📈 任务进度更新: {progress}, 剩余待执行: {remaining} 个任务")
-                log(f"📈 任务进度更新: {progress}, 剩余待执行: {remaining} 个任务")
-                await log_to_frontend(f"📈 任务进度更新: {progress}, 剩余待执行: {remaining} 个任务")
-        
-        tasks = []
-        for i in range(thread_count):
-            tasks.append(worker_task(i + 1))
-        
-        await asyncio.gather(*tasks)
+
+        novel_items = [
+            {"novel": novel, "index": idx, "total": total_count}
+            for idx, novel in enumerate(novel_list, 1)
+        ]
+
+        async def on_chapter_done(result, novel):
+            if result.get("success"):
+                novel.current_state = 3
+                novel.save()
+
+        summary = await run_multithread_chapters(
+            novel_items=novel_items,
+            novel_name=target_novel_name or "",
+            thread_count=thread_count,
+            base_server=base_server,
+            base_role_list=load_role_list,
+            parse_chapter_fn=lambda n: parse_novel_data_bind_role_audio(
+                n.section_data_json,
+                n.after_analysis_data_json,
+                n.novel_name,
+            ),
+            on_log=log_to_frontend,
+            on_chapter_done=on_chapter_done,
+        )
+
+        success_count = summary["success_count"]
+        fail_count = summary["fail_count"]
         
         print("=" * 80)
-        print("🏁 所有工作线程执行完成")
+        print("🏁 所有并发模型任务执行完成")
         print("📊 执行结果统计:")
         print(f"   ✅ 成功: {success_count} 个章节")
         print(f"   ❌ 失败: {fail_count} 个章节")
@@ -968,7 +912,7 @@ async def batch_generate_novel(novel_name: str, chapter_count: int, thread_count
         print("=" * 80)
         
         log("=" * 80)
-        log("🏁 所有工作线程执行完成")
+        log("🏁 所有并发模型任务执行完成")
         log("📊 执行结果统计:")
         log(f"   ✅ 成功: {success_count} 个章节")
         log(f"   ❌ 失败: {fail_count} 个章节")
@@ -976,7 +920,7 @@ async def batch_generate_novel(novel_name: str, chapter_count: int, thread_count
         log("=" * 80)
         
         await log_to_frontend("=" * 60)
-        await log_to_frontend("🏁 所有工作线程执行完成")
+        await log_to_frontend("🏁 所有并发模型任务执行完成")
         await log_to_frontend("📊 执行结果统计:")
         await log_to_frontend(f"   ✅ 成功: {success_count} 个章节")
         await log_to_frontend(f"   ❌ 失败: {fail_count} 个章节")
@@ -986,13 +930,25 @@ async def batch_generate_novel(novel_name: str, chapter_count: int, thread_count
         print("🎉 批量生成任务完成")
         log("🎉 批量生成任务完成")
         await log_to_frontend("🎉 批量生成任务完成！")
-        
+
+        shutdown_info = {"triggered": False}
+        if auto_shutdown:
+            shutdown_desc = "按导入顺序批量音频生成" if target_novel_name is None else f"小说《{target_novel_name}》批量音频生成"
+            shutdown_info = schedule_system_shutdown(
+                delay_seconds=60,
+                reason=f"{shutdown_desc}已完成，系统将在60秒后自动关机",
+            )
+
         return {
             "message": "批量生成任务已完成",
-            "novel_name": novel_name,
+            "novel_name": target_novel_name or "",
+            "generate_all": target_novel_name is None,
             "chapter_count": total_count,
             "success_count": success_count,
             "fail_count": fail_count,
+            "active_models": summary["active_models"],
+            "auto_shutdown": auto_shutdown,
+            "shutdown_triggered": bool(shutdown_info.get("triggered")),
             "status": "success"
         }
         
@@ -1893,29 +1849,42 @@ async def websocket_endpoint(websocket: WebSocket):
 
 
 @app.post("/api/novels/batch-analyze")
-async def batch_analyze_novel(novel_name: str, thread_count: int, chapter_count: int):
+async def batch_analyze_novel(
+    novel_name: Optional[str] = Query(default=None, description="小说名称（为空或开启parse_all时按导入顺序全部解析）"),
+    thread_count: int = Query(..., ge=1, description="线程数（无上限）"),
+    chapter_count: int = Query(..., ge=1, description="章节数"),
+    parse_all: bool = Query(default=False, description="是否按导入顺序全部解析"),
+    auto_shutdown: bool = Query(default=False, description="任务完成后是否自动关机"),
+):
     """批量解析小说
 
     参数：
-    - novel_name: 小说名称
+    - novel_name: 小说名称（为空或 parse_all=True 时按导入顺序全部解析）
     - thread_count: 线程数
     - chapter_count: 章节数
+    - parse_all: 是否按导入顺序全部解析
+    - auto_shutdown: 完成后是否自动关机
 
     功能：
     1. 接收参数并打印
     2. 实时发送日志到前端
     """
+    target_novel_name = None if (parse_all or not novel_name) else novel_name
+    mode_label = "按导入顺序全部解析（按创建时间升序）" if target_novel_name is None else f"指定小说: {target_novel_name}"
+
     # 打印接收到的参数
     print(f"=" * 50)
     log(f"=" * 50)
     print(f"开始批量解析小说")
     log(f"开始批量解析小说")
-    print(f"小说名称: {novel_name}")
-    log(f"小说名称: {novel_name}")
+    print(f"解析模式: {mode_label}")
+    log(f"解析模式: {mode_label}")
     print(f"线程数: {thread_count}")
     log(f"线程数: {thread_count}")
     print(f"章节数: {chapter_count}")
     log(f"章节数: {chapter_count}")
+    print(f"完成后自动关机: {auto_shutdown}")
+    log(f"完成后自动关机: {auto_shutdown}")
     print(f"=" * 50)
     log(f"=" * 50)
 
@@ -1929,10 +1898,9 @@ async def batch_analyze_novel(novel_name: str, thread_count: int, chapter_count:
             log(f"发送日志到前端失败: {e}")
             log_error(f"发送日志到前端失败: {str(e)}")
 
-    # 调用main函数，传递参数和日志回调
-    # main函数现在支持novel_name, chapter_count, thread_count和log_callback参数
-    await async_parse_text(
-        novel_name=novel_name,
+    # 调用async_parse_text函数，传递参数和日志回调
+    parse_summary = await async_parse_text(
+        novel_name=target_novel_name,
         chapter_count=chapter_count,
         thread_count=thread_count,
         log_callback=log_to_frontend
@@ -1942,11 +1910,26 @@ async def batch_analyze_novel(novel_name: str, thread_count: int, chapter_count:
     log(f"解析完成")
     await manager.send_message(f"解析完成\n")
 
+    shutdown_info = {"triggered": False}
+    if auto_shutdown:
+        if parse_summary and parse_summary.get("cancelled"):
+            log("⚠️ 批量解析已取消，跳过自动关机")
+        elif not parse_summary or parse_summary.get("total", 0) == 0:
+            log("⏭️ 无待解析章节，跳过自动关机")
+        else:
+            shutdown_info = schedule_system_shutdown(
+                delay_seconds=60,
+                reason="批量小说解析任务已完成，系统将在60秒后自动关机",
+            )
+
     return {
         "message": "批量解析任务已提交",
-        "novel_name": novel_name,
+        "novel_name": target_novel_name or "",
+        "parse_all": target_novel_name is None,
         "thread_count": thread_count,
         "chapter_count": chapter_count,
+        "auto_shutdown": auto_shutdown,
+        "shutdown_triggered": bool(shutdown_info.get("triggered")),
         "status": "success"
     }
 
@@ -1971,6 +1954,7 @@ class SettingsRequest(BaseModel):
     """设置请求模型"""
     database_name: Optional[str] = None
     max_section_length: Optional[int] = None
+    is_opencode_go: Optional[bool] = None
     api_key: Optional[str] = None
     base_url: Optional[str] = None
     model_name: Optional[str] = None
@@ -1991,6 +1975,7 @@ def get_default_settings() -> dict:
     return {
         "database_name": "novels.db",
         "max_section_length": 3000,
+        "is_opencode_go": False,
         "api_key": "",
         "base_url": "https://api.openai.com/v1",
         "model_name": "gpt-3.5-turbo",
@@ -2010,17 +1995,21 @@ def get_default_settings() -> dict:
 @app.get("/api/settings")
 def get_settings():
     """获取系统设置"""
+    from utils.config import OPENCODE_GO_BASE_URL
+
+    defaults = get_default_settings()
     if not os.path.exists(CONFIG_FILE):
-        return get_default_settings()
+        return {**defaults, "opencode_go_base_url": OPENCODE_GO_BASE_URL}
 
     try:
         with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
+            loaded = json.load(f)
+        return {**defaults, **loaded, "opencode_go_base_url": OPENCODE_GO_BASE_URL}
     except Exception as e:
         print(f"读取配置文件失败: {e}")
         log(f"读取配置文件失败: {e}")
         log_error(f"读取配置文件失败: {str(e)}")
-        return get_default_settings()
+        return {**defaults, "opencode_go_base_url": OPENCODE_GO_BASE_URL}
 
 
 @app.post("/api/settings")
@@ -2075,19 +2064,24 @@ class ScheduledParseJob(BaseModel):
     novel_name: Optional[str] = None  # 全部解析模式时可为空
     chapter_count: int
     thread_count: int
+    auto_shutdown: bool = False
 
 class ScheduledGenerateJob(BaseModel):
     job_id: str
     cron: str
-    novel_name: str
+    novel_name: Optional[str] = None
     chapter_count: int
+    generate_all: bool = False
+    auto_shutdown: bool = False
 
 class ScheduledMultithreadGenerateJob(BaseModel):
     job_id: str
     cron: str
-    novel_name: str
+    novel_name: Optional[str] = None
     chapter_count: int
     thread_count: int
+    generate_all: bool = False
+    auto_shutdown: bool = False
 
 @app.post("/api/scheduled-tasks/parse")
 async def create_scheduled_parse_job(job: ScheduledParseJob):
@@ -2098,13 +2092,15 @@ async def create_scheduled_parse_job(job: ScheduledParseJob):
             cron=job.cron,
             novel_name=job.novel_name,
             chapter_count=job.chapter_count,
-            thread_count=job.thread_count
+            thread_count=job.thread_count,
+            auto_shutdown=job.auto_shutdown
         )
 
         if success:
             return {
                 "message": "定时解析任务创建成功",
                 "job_id": job.job_id,
+                "auto_shutdown": job.auto_shutdown,
                 "status": "success"
             }
         else:
@@ -2127,14 +2123,18 @@ async def create_scheduled_generate_job(job: ScheduledGenerateJob):
         success = add_generate_job(
             job_id=job.job_id,
             cron=job.cron,
-            novel_name=job.novel_name,
-            chapter_count=job.chapter_count
+            novel_name=job.novel_name or "",
+            chapter_count=job.chapter_count,
+            auto_shutdown=job.auto_shutdown,
+            generate_all=job.generate_all
         )
 
         if success:
             return {
                 "message": "定时生成任务创建成功",
                 "job_id": job.job_id,
+                "generate_all": job.generate_all,
+                "auto_shutdown": job.auto_shutdown,
                 "status": "success"
             }
         else:
@@ -2157,15 +2157,19 @@ async def create_scheduled_multithread_generate_job(job: ScheduledMultithreadGen
         success = add_multithread_generate_job(
             job_id=job.job_id,
             cron=job.cron,
-            novel_name=job.novel_name,
+            novel_name=job.novel_name or "",
             chapter_count=job.chapter_count,
-            thread_count=job.thread_count
+            thread_count=job.thread_count,
+            auto_shutdown=job.auto_shutdown,
+            generate_all=job.generate_all
         )
 
         if success:
             return {
                 "message": "定时多线程生成音频任务创建成功",
                 "job_id": job.job_id,
+                "generate_all": job.generate_all,
+                "auto_shutdown": job.auto_shutdown,
                 "status": "success"
             }
         else:
@@ -2184,9 +2188,11 @@ async def create_scheduled_multithread_generate_job(job: ScheduledMultithreadGen
 class ScheduledWatchdogJob(BaseModel):
     job_id: str
     cron: str
-    novel_name: str
+    novel_name: Optional[str] = None
     chapter_count: int
     thread_count: int
+    generate_all: bool = False
+    auto_shutdown: bool = False
 
 @app.post("/api/scheduled-tasks/watchdog")
 async def create_scheduled_watchdog_job(job: ScheduledWatchdogJob):
@@ -2195,15 +2201,19 @@ async def create_scheduled_watchdog_job(job: ScheduledWatchdogJob):
         success = add_watchdog_job(
             job_id=job.job_id,
             cron=job.cron,
-            novel_name=job.novel_name,
+            novel_name=job.novel_name or "",
             chapter_count=job.chapter_count,
-            thread_count=job.thread_count
+            thread_count=job.thread_count,
+            auto_shutdown=job.auto_shutdown,
+            generate_all=job.generate_all
         )
 
         if success:
             return {
                 "message": "看门狗任务创建成功",
                 "job_id": job.job_id,
+                "generate_all": job.generate_all,
+                "auto_shutdown": job.auto_shutdown,
                 "status": "success"
             }
         else:
@@ -2391,16 +2401,24 @@ async def clear_scheduled_tasks_logs():
         )
 
 @app.get("/api/novel/max-chapters")
-async def get_max_chapters(novel_name: str, current_state: int):
-    """获取指定小说在指定状态下的最大章节数"""
+async def get_max_chapters(
+    novel_name: Optional[str] = Query(default=None, description="小说名称（为空时统计全部小说）"),
+    current_state: int = Query(..., description="章节状态"),
+):
+    """获取指定小说或全部小说在指定状态下的最大章节数"""
     try:
-        count = Novel.select().where(
-            Novel.novel_name == novel_name,
-            Novel.current_state == current_state
-        ).count()
+        if novel_name:
+            count = Novel.select().where(
+                Novel.novel_name == novel_name,
+                Novel.current_state == current_state
+            ).count()
+        else:
+            count = Novel.select().where(
+                Novel.current_state == current_state
+            ).count()
 
         return {
-            "novel_name": novel_name,
+            "novel_name": novel_name or "",
             "current_state": current_state,
             "max_chapters": count
         }
@@ -2413,6 +2431,46 @@ async def get_max_chapters(novel_name: str, current_state: int):
         )
 #============== 定时任务管理API结束 ===============
 # ============ TTS 模型控制接口 ============
+@app.get("/api/system/shutdown-status")
+async def api_get_shutdown_status():
+    """获取当前系统自动关机倒计时状态"""
+    status_data = get_shutdown_status()
+    return {
+        **status_data,
+        "status": "success"
+    }
+
+
+@app.post("/api/system/shutdown/confirm")
+async def api_confirm_immediate_shutdown():
+    """确认立即关机"""
+    res = confirm_immediate_shutdown()
+    if not res.get("triggered"):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=res.get("message") or "立即关机失败"
+        )
+    return {
+        **res,
+        "status": "success"
+    }
+
+
+@app.post("/api/system/shutdown/cancel")
+async def api_cancel_system_shutdown():
+    """取消自动关机"""
+    res = cancel_system_shutdown()
+    if not res.get("cancelled"):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=res.get("message") or "取消自动关机失败"
+        )
+    return {
+        **res,
+        "status": "success"
+    }
+
+
 @app.get("/api/tts/status")
 async def get_tts_status():
     """返回TTS模型状态"""
@@ -2421,6 +2479,17 @@ async def get_tts_status():
         "model_name": "LuxTTS-ONNX (DirectML)",
         "status": "loaded" if server != "" else "stopped"
     }
+
+@app.get("/api/tts/gpu-info")
+async def get_tts_gpu_info(
+    thread_count: Optional[int] = Query(default=None, ge=1, le=32, description="预计并发线程数（模型数）"),
+    chapter_count: Optional[int] = Query(default=None, ge=0, description="待生成章节数（可选）"),
+):
+    """返回GPU硬件信息及多线程并发时的预计GPU显存占用与使用率。"""
+    model_loaded = server != ""
+    if thread_count is None:
+        return await asyncio.to_thread(get_gpu_resource_profile, model_loaded)
+    return await asyncio.to_thread(estimate_gpu_resources, thread_count, chapter_count, model_loaded)
 @app.post("/api/tts/load")
 async def load_tts_model():
     """加载TTS模型"""
