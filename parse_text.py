@@ -276,8 +276,8 @@ class DynamicConcurrentProcessor:
             return True
         return False
 
-    def _stream_once(self, text: str, model_name: str, reasoning_effort: Optional[str] = None) -> tuple[str, Optional[str]]:
-        """执行单次流式对话请求并返回 (清理后文本, finish_reason)。"""
+    def _stream_once(self, text: str, model_name: str, reasoning_effort: Optional[str] = None) -> tuple[str, Optional[str], str]:
+        """执行单次流式对话请求并返回 (清理后文本, finish_reason, 拒绝回答文本)。"""
         req_kwargs = {
             "model": model_name,
             "messages": [
@@ -298,16 +298,59 @@ class DynamicConcurrentProcessor:
 
         response = self.client.chat.completions.create(**req_kwargs)
         parts: List[str] = []
+        refusal_parts: List[str] = []
         finish_reason: Optional[str] = None
         for chunk in response:
-            if chunk.choices:
-                choice0 = chunk.choices[0]
-                if getattr(choice0, "finish_reason", None):
-                    finish_reason = choice0.finish_reason
-                delta = getattr(choice0, "delta", None)
-                if delta and getattr(delta, "content", None):
-                    parts.append(delta.content)
-        return clean_thinking_content("".join(parts)), finish_reason
+            if not chunk.choices:
+                continue
+            choice0 = chunk.choices[0]
+            if getattr(choice0, "finish_reason", None):
+                finish_reason = choice0.finish_reason
+            delta = getattr(choice0, "delta", None)
+            if not delta:
+                continue
+            refusal = getattr(delta, "refusal", None)
+            if refusal:
+                refusal_parts.append(str(refusal))
+            content = getattr(delta, "content", None)
+            if content:
+                parts.append(str(content))
+        return (
+            clean_thinking_content("".join(parts)),
+            finish_reason,
+            clean_thinking_content("".join(refusal_parts)),
+        )
+
+    @staticmethod
+    def _is_content_refusal_error(exc: Exception) -> bool:
+        """判断异常是否由上游内容安全策略拒绝引起。"""
+        parts = [str(exc)]
+        for attr in ("code", "body"):
+            value = getattr(exc, attr, None)
+            if value:
+                parts.append(str(value))
+        message = " ".join(parts).lower()
+        markers = (
+            "content_filter",
+            "content filter",
+            "content-filter",
+            "content_policy",
+            "content policy",
+            "content management policy",
+            "content moderation",
+            "moderation",
+            "sensitive content",
+            "safety system",
+            "safety policy",
+            "safety filter",
+            "safety",
+            "内容安全",
+            "内容审核",
+            "敏感内容",
+            "违规内容",
+            "拒绝回答",
+        )
+        return any(marker in message for marker in markers)
 
     @staticmethod
     def _has_valid_parse_json(text_out: str) -> bool:
@@ -352,72 +395,22 @@ class DynamicConcurrentProcessor:
     ) -> Dict:
         """
         发送单个请求到 OpenAI API
-        使用线程池执行流式请求，避免阻塞事件循环；解析出错时最多自动重试3次。
+        使用线程池执行流式请求，避免阻塞事件循环。
+        内容安全拒绝时切换下一个备用模型重试；其它错误使用当前模型重试，最多重试 max_retries 次。
         """
         retry_limit = self.max_retries if max_retries is None else max(0, int(max_retries))
         loop = asyncio.get_running_loop()
 
-        def sync_stream_request():
-            """同步的流式请求函数"""
-            used_model = self.model_name
-            try:
-                full_response_text, finish_reason = self._stream_once(text, used_model)
-            except Exception as primary_exc:
-                if not self.is_opencode_go:
-                    raise
-                log(
-                    f"⚠️ 章节 {db_id} 主模型 {used_model} 请求异常 ({primary_exc})，"
-                    f"自动尝试 OpenCode Go 备用模型..."
-                )
-                for fb_model in OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS:
-                    if fb_model == used_model:
-                        continue
-                    try:
-                        fb_text, fb_reason = self._stream_once(
-                            text, fb_model, reasoning_effort="low"
-                        )
-                        if self._has_valid_parse_json(fb_text):
-                            log(f"✅ 章节 {db_id} 备用模型 {fb_model} 重试解析成功")
-                            return fb_text, fb_model, fb_reason
-                    except Exception as fb_exc:
-                        log_error(f"备用模型 {fb_model} 重试章节 {db_id} 出错: {fb_exc}")
-                raise
+        current_model = self.model_name
+        fallback_models: List[str] = []
+        if self.is_opencode_go:
+            fallback_models = [
+                model for model in OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS
+                if model != self.model_name
+            ]
+        next_fallback_index = 0
+        last_error_text = "未知解析错误"
 
-            # OpenCode Go 套餐下，若主模型因内容安全过滤拒绝（content_filter）或未返回有效 JSON，按序切换同套餐备用模型重试
-            if self.is_opencode_go and (
-                finish_reason == "content_filter" or not self._has_valid_parse_json(full_response_text)
-            ):
-                log(
-                    f"⚠️ 章节 {db_id} 主模型 {used_model} 返回异常 "
-                    f"(finish_reason={finish_reason}, len={len(full_response_text.strip())})，"
-                    f"自动尝试 OpenCode Go 备用模型..."
-                )
-                for fb_model in OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS:
-                    if fb_model == used_model:
-                        continue
-                    try:
-                        fb_text, fb_reason = self._stream_once(
-                            text, fb_model, reasoning_effort="low"
-                        )
-                        if self._has_valid_parse_json(fb_text):
-                            log(f"✅ 章节 {db_id} 备用模型 {fb_model} 重试解析成功")
-                            return fb_text, fb_model, fb_reason
-                        log_error(
-                            f"备用模型 {fb_model} 重试章节 {db_id} 仍未返回有效 JSON "
-                            f"(finish_reason={fb_reason}, preview={fb_text[:120]!r})"
-                        )
-                    except Exception as fb_exc:
-                        log_error(f"备用模型 {fb_model} 重试章节 {db_id} 出错: {fb_exc}")
-
-            if self.validate_parse_json and not self._has_valid_parse_json(full_response_text):
-                preview = str(full_response_text or "")[:160].replace("\n", " ")
-                raise ValueError(
-                    f"模型未返回有效解析 JSON (model={used_model}, finish_reason={finish_reason}, preview={preview!r})"
-                )
-
-            return full_response_text, used_model, finish_reason
-
-        last_error: Optional[Exception] = None
         for attempt in range(retry_limit + 1):
             if self.is_cancelled():
                 return {
@@ -428,60 +421,103 @@ class DynamicConcurrentProcessor:
                     'retries_used': attempt,
                     'timestamp': time.time(),
                 }
+
+            used_model = current_model
+            reasoning_effort = "low" if used_model != self.model_name else None
+            refusal_triggered = False
+
             try:
-                # 在线程池中执行同步请求
-                full_response_text, used_model, finish_reason = await loop.run_in_executor(
+                # 在线程池中执行同步流式请求
+                full_response_text, finish_reason, refusal_text = await loop.run_in_executor(
                     self.thread_pool,
-                    sync_stream_request,
+                    self._stream_once,
+                    text,
+                    used_model,
+                    reasoning_effort,
                 )
 
-                return {
-                    'task_id': task_id,
-                    'db_id': db_id,  # 添加数据库ID
-                    'status': 'success',
-                    'content': full_response_text,
-                    'retries_used': attempt,
-                    'raw_response': {
-                        'id': None,
-                        'model': used_model,
-                        'stop_reason': finish_reason,
-                        'finish_reason': finish_reason,
-                        'usage': {
-                            'input_tokens': None,
-                            'output_tokens': None,
+                if (
+                    str(finish_reason or "").lower() == "content_filter"
+                    or bool(refusal_text.strip())
+                ):
+                    refusal_triggered = True
+                    last_error_text = (
+                        f"模型内容安全拒绝回答 (model={used_model}, finish_reason={finish_reason}, "
+                        f"refusal={refusal_text[:120]!r}, preview={full_response_text[:120]!r})"
+                    )
+                elif self.validate_parse_json and not self._has_valid_parse_json(full_response_text):
+                    preview = str(full_response_text or "")[:160].replace("\n", " ")
+                    raise ValueError(
+                        f"模型未返回有效解析 JSON (model={used_model}, finish_reason={finish_reason}, preview={preview!r})"
+                    )
+                else:
+                    return {
+                        'task_id': task_id,
+                        'db_id': db_id,  # 添加数据库ID
+                        'status': 'success',
+                        'content': full_response_text,
+                        'retries_used': attempt,
+                        'raw_response': {
+                            'id': None,
+                            'model': used_model,
+                            'stop_reason': finish_reason,
+                            'finish_reason': finish_reason,
+                            'usage': {
+                                'input_tokens': None,
+                                'output_tokens': None,
+                            },
                         },
-                    },
-                    'timestamp': time.time(),
-                }
+                        'timestamp': time.time(),
+                    }
             except Exception as e:
-                last_error = e
+                last_error_text = str(e)
+                refusal_triggered = self._is_content_refusal_error(e)
                 log_error(
                     f"send_request 发送请求失败 (task_id={task_id}, db_id={db_id}, "
-                    f"attempt={attempt + 1}/{retry_limit + 1}): {str(e)}"
+                    f"attempt={attempt + 1}/{retry_limit + 1}, model={used_model}): {str(e)}"
                 )
-                if attempt < retry_limit and not self.is_cancelled():
-                    wait_seconds = min(2 ** attempt, 5)
-                    log(
-                        f"⚠️ 章节 {db_id} 解析出错，{wait_seconds}秒后进行第 {attempt + 1}/{retry_limit} 次重试: {e}"
-                    )
-                    if await self._sleep_with_cancel(wait_seconds):
-                        return {
-                            'task_id': task_id,
-                            'db_id': db_id,
-                            'status': 'error',
-                            'error': '任务已取消',
-                            'retries_used': attempt + 1,
-                            'timestamp': time.time(),
-                        }
-                    continue
-                traceback.print_exc()
 
-        log(f"❌ 章节 {db_id} 重试 {retry_limit} 次后仍解析失败: {last_error}")
+            if attempt >= retry_limit:
+                break
+
+            wait_seconds = min(2 ** attempt, 5)
+            next_model = current_model
+            if refusal_triggered:
+                if next_fallback_index < len(fallback_models):
+                    next_model = fallback_models[next_fallback_index]
+                    next_fallback_index += 1
+                    log(
+                        f"⚠️ 章节 {db_id} 模型内容安全拒绝回答，切换备用模型 {next_model}，"
+                        f"{wait_seconds}秒后进行第 {attempt + 1}/{retry_limit} 次重试: {last_error_text}"
+                    )
+                else:
+                    log(
+                        f"⚠️ 章节 {db_id} 模型内容安全拒绝回答，没有可用的备用模型，"
+                        f"{wait_seconds}秒后使用当前模型 {current_model} 进行第 {attempt + 1}/{retry_limit} 次重试"
+                    )
+            else:
+                log(
+                    f"⚠️ 章节 {db_id} 解析出错，{wait_seconds}秒后使用当前模型 {current_model} 进行第 "
+                    f"{attempt + 1}/{retry_limit} 次重试: {last_error_text}"
+                )
+
+            if await self._sleep_with_cancel(wait_seconds):
+                return {
+                    'task_id': task_id,
+                    'db_id': db_id,
+                    'status': 'error',
+                    'error': '任务已取消',
+                    'retries_used': attempt + 1,
+                    'timestamp': time.time(),
+                }
+            current_model = next_model
+
+        log(f"❌ 章节 {db_id} 重试 {retry_limit} 次后仍解析失败: {last_error_text}")
         return {
             'task_id': task_id,
             'db_id': db_id,  # 添加数据库ID
             'status': 'error',
-            'error': str(last_error) if last_error else '未知解析错误',
+            'error': last_error_text,
             'retries_used': retry_limit,
             'timestamp': time.time(),
         }
@@ -1180,6 +1216,45 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
         "cancelled": False,
     }
 
+def _get_excluded_fallback_audio_names(novel_name: str) -> tuple[list, list]:
+    """获取兜底随机选角时需排除的音色：
+    - top_lead_names: 当前小说中出场率最高的男、女角色各自绑定的音频角色名
+    - narration_names: 当前小说中“旁白”角色绑定的音频角色名
+    """
+    top_lead_names = []
+    for g in ("男", "女"):
+        top_role = (
+            Role.select(Role.bind_audio_name)
+            .where(
+                (Role.novel_name == novel_name)
+                & (Role.gender == g)
+                & (Role.role_name != "旁白")
+                & (Role.bind_audio_name != "")
+            )
+            .order_by(Role.presence_rate.desc())
+            .limit(1)
+            .get_or_none()
+        )
+        if top_role and top_role.bind_audio_name and top_role.bind_audio_name not in top_lead_names:
+            top_lead_names.append(top_role.bind_audio_name)
+
+    narration_names = []
+    narration_role = (
+        Role.select(Role.bind_audio_name)
+        .where(
+            (Role.novel_name == novel_name)
+            & (Role.role_name == "旁白")
+            & (Role.bind_audio_name != "")
+        )
+        .limit(1)
+        .get_or_none()
+    )
+    if narration_role and narration_role.bind_audio_name:
+        narration_names.append(narration_role.bind_audio_name)
+
+    return top_lead_names, narration_names
+
+
 def parse_novel_data_bind_role_audio(text_json,parse_text_json,novel_name):
     """
     根据分片数据和解析后的数据制造成等待生成的章节数据，如果没有绑定角色，则自动绑定角色
@@ -1199,8 +1274,8 @@ def parse_novel_data_bind_role_audio(text_json,parse_text_json,novel_name):
         )
         has_bind_audio_role_names = []
         for role in has_bind_audio_role_name_list:
-            # print(role.bind_audio_name)
-            has_bind_audio_role_names.append(role.bind_audio_name)
+            if role.bind_audio_name:
+                has_bind_audio_role_names.append(role.bind_audio_name)
         # 出场率达不到配置文件数值的配角的绑定音频角色对象，用来保证一整个章节内配角音频相同
         supporting_role_bind_obj = {}
         #为对应的句子绑定角色音频和类型数据
@@ -1235,49 +1310,74 @@ def parse_novel_data_bind_role_audio(text_json,parse_text_json,novel_name):
                                 presence_rate = 0
                             )
                         #小说角色没有绑定角色音频
-                        if role.bind_audio_name == "" and supporting_role_bind_obj.get(role_name) is None:
-                            #查找没有绑定过和符合性别的音频角色
-                            not_bind_role_audio_list = RoleAudio.select().where(RoleAudio.role_name.not_in(has_bind_audio_role_names))
+                        if (role.bind_audio_name or "") == "" and supporting_role_bind_obj.get(role_name) is None:
+                            # 优先查找未被绑定的符合性别的音频角色
+                            not_bind_role_audio_list = RoleAudio.select().where(RoleAudio.gender == gender)
+                            if has_bind_audio_role_names:
+                                not_bind_role_audio_list = not_bind_role_audio_list.where(
+                                    RoleAudio.role_name.not_in(has_bind_audio_role_names)
+                                )
                             print(has_bind_audio_role_names)
-                            # print(gender)
-                            # print(role.role_name)
                             print(f"角色名：{role.role_name}，性别：{gender}，没有绑定音频角色，开始为他分配")
-                            not_bind_role_audio_list = not_bind_role_audio_list.where(RoleAudio.gender == gender)
-                            random_role_audio = not_bind_role_audio_list.order_by(fn.Random()).limit(1)
-                            # print(random_role_audio)
-                            random_role_audio = random_role_audio.get_or_none()
-                            # print("*"*80)
-                            #如果还有角色未被绑定
+                            random_role_audio = not_bind_role_audio_list.order_by(fn.Random()).limit(1).get_or_none()
+                            # 如果还有符合性别的未绑定音色，随机绑定其中一个
                             if random_role_audio:
                                 role.bind_audio_name = random_role_audio.role_name
                                 bind_audio_name = random_role_audio.role_name
                                 print(f"找到未被分配的音频角色，音频角色：{random_role_audio.role_name}")
                             else:
-                                #角色已经被绑定完了，从音频库里面随机选一个
-                                temp_audio_role = RoleAudio.select().where(RoleAudio.gender == gender).order_by(fn.Random()).limit(1).get_or_none()
-                                role.bind_audio_name = temp_audio_role.role_name
-                                bind_audio_name = temp_audio_role.role_name
-                                print(f"所有音频角色已被分配完毕，正在随机分配已有的音频角色：{temp_audio_role.role_name}")
+                                # 没有符合的未绑定音色：随机绑定非出场率最高的男/女角色之外的符合性别的角色音色
+                                top_lead_names, narration_names = _get_excluded_fallback_audio_names(novel_name)
+                                excluded_all = list(dict.fromkeys(top_lead_names + narration_names))
+                                fallback_query = RoleAudio.select().where(RoleAudio.gender == gender)
+                                if excluded_all:
+                                    fallback_query = fallback_query.where(
+                                        RoleAudio.role_name.not_in(excluded_all)
+                                    )
+                                temp_audio_role = fallback_query.order_by(fn.Random()).limit(1).get_or_none()
+                                if temp_audio_role is None and top_lead_names:
+                                    temp_audio_role = (
+                                        RoleAudio.select()
+                                        .where(
+                                            (RoleAudio.gender == gender)
+                                            & RoleAudio.role_name.not_in(top_lead_names)
+                                        )
+                                        .order_by(fn.Random())
+                                        .limit(1)
+                                        .get_or_none()
+                                    )
+                                if temp_audio_role is None:
+                                    temp_audio_role = RoleAudio.select().where(RoleAudio.gender == gender).order_by(fn.Random()).limit(1).get_or_none()
+                                if temp_audio_role is None:
+                                    temp_audio_role = RoleAudio.select().order_by(fn.Random()).limit(1).get_or_none()
+                                if temp_audio_role is not None:
+                                    role.bind_audio_name = temp_audio_role.role_name
+                                    bind_audio_name = temp_audio_role.role_name
+                                    print(f"未找到未绑定音色，已随机分配非最高出场率主角外的符合性别音频角色：{temp_audio_role.role_name}")
+                                else:
+                                    bind_audio_name = ""
 
                             #为出场率大于阈值的角色绑定音频
                             bind_audio_threshold = load_config(config_path, "bind_audio_presence_rate")
                             if bind_audio_threshold is None:
                                 bind_audio_threshold = 0.15
-                            if role.role_name != "BUG角色" and role.presence_rate > bind_audio_threshold:
+                            if role.role_name != "BUG角色" and bind_audio_name and role.presence_rate > bind_audio_threshold:
                                 role.bind_audio_name = bind_audio_name
                                 role.is_bind = True
                                 log(f"角色 {role.role_name} 的出场率为 {str(role.presence_rate)},大于{str(bind_audio_threshold*100)}%，为他/她绑定音频角色：{bind_audio_name}")
                                 print(f"角色 {role.role_name} 的出场率为 {str(role.presence_rate)},大于{str(bind_audio_threshold*100)}%，为他/她绑定音频角色：{bind_audio_name}")
                                 role.save()
+                                if bind_audio_name not in has_bind_audio_role_names:
+                                    has_bind_audio_role_names.append(bind_audio_name)
                             #     给达不到出场率要求的配角复用本章音频角色
-                            elif role.role_name != "BUG角色" and supporting_role_bind_obj.get(role.role_name) is None:
+                            elif role.role_name != "BUG角色" and bind_audio_name and supporting_role_bind_obj.get(role.role_name) is None:
                                 supporting_role_bind_obj[role.role_name] = bind_audio_name
-                        elif role.bind_audio_name != "":
+                        elif (role.bind_audio_name or "") != "":
                             bind_audio_name = role.bind_audio_name
                         else:
+                            bind_audio_name = supporting_role_bind_obj.get(role.role_name) or ""
                             print(f"配角 {role.role_name} 出场率小于配置文件，本章复用音频角色：{bind_audio_name}")
                             log(f"配角 {role.role_name} 出场率小于配置文件，本章复用音频角色：{bind_audio_name}")
-                            bind_audio_name = supporting_role_bind_obj.get(role.role_name)
                     #如果小说角色绑定了角色音频
                     temp_obj = {
                         "role_name": role_name,

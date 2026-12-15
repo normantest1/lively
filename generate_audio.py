@@ -1,5 +1,6 @@
 import re
 import sys
+import ctypes
 import threading
 import multiprocessing
 import subprocess
@@ -80,9 +81,12 @@ SYNTH_GAIN_MAX = 8.0
 # 多模型真正并发通过独立进程隔离 DirectML 上下文，避免同进程并发触发 887A0005）
 TTS_INFER_LOCK = threading.RLock()
 
-# GPU 资源实测基准（基于 LuxTTS-ONNX + DirectML：单模型约 1950MB 专用显存）
+# GPU / 系统内存实测基准（基于 LuxTTS-ONNX + DirectML：单模型约 1950MB 专用显存、约 3550MB 虚拟内存提交）
 PER_MODEL_VRAM_MB = 1950.0
 DEFAULT_SYSTEM_BASE_VRAM_MB = 2350.0
+PER_MODEL_COMMIT_MB = 3550.0
+CPU_PER_MODEL_COMMIT_MB = 1200.0
+OS_COMMIT_RESERVE_MB = 600.0
 GPU_UTIL_BY_THREADS = {1: 67, 2: 82, 3: 96, 4: 98}
 _GPU_MEM_CACHE: Dict[str, Any] = {"ts": 0.0, "dedicated_mb": None}
 
@@ -93,11 +97,17 @@ def _get_infer_lock(lux_tts) -> threading.RLock:
     return lock if lock is not None else TTS_INFER_LOCK
 
 
-def create_luxtts_model(model_dir=None, device: Optional[str] = None, verbose: bool = True) -> LuxTTSONNX:
+def create_luxtts_model(
+    model_dir=None,
+    device: Optional[str] = None,
+    dml_device: Optional[int] = None,
+    verbose: bool = True,
+) -> LuxTTSONNX:
     """创建 LuxTTS-ONNX 模型实例（默认走 DirectML GPU，适配 AMD 显卡）。
 
     :param model_dir: 模型目录，默认 ./luxtts_voice_api/models
     :param device: 推理设备，默认取环境变量 LUXTTS_DEVICE，未设置时用 "dml"（DirectML GPU）
+    :param dml_device: DirectML 显卡设备序号（可选，传入后跳过重复测速选卡）
     :param verbose: 是否打印模型日志
     """
     resolved_dir = Path(model_dir) if model_dir else LUXTTS_MODEL_DIR
@@ -112,6 +122,7 @@ def create_luxtts_model(model_dir=None, device: Optional[str] = None, verbose: b
     tts = LuxTTSONNX(
         model_dir=resolved_dir,
         device=resolved_device,
+        dml_device=dml_device if dml_device is not None else "auto",
         verbose=verbose,
     )
     tts._infer_lock = threading.RLock()
@@ -997,6 +1008,25 @@ def convert_text(text):
     text = ''.join([c for c in text if is_allowed_char(c)])
     text = text.replace("%","")
     return text
+def _is_fatal_worker_error(exc: BaseException) -> bool:
+    """判断异常是否为内存/系统资源/DirectML设备崩溃等不可继续重试的致命错误。"""
+    if isinstance(exc, (MemoryError, UnicodeDecodeError)):
+        return True
+    msg = str(exc).lower()
+    fatal_markers = (
+        "bad allocation",
+        "unable to allocate",
+        "can't start new thread",
+        "disk i/o error",
+        "winerror 1450",
+        "887a0005",
+        "887a0006",
+        "device_removed",
+        "out of memory",
+    )
+    return any(marker in msg for marker in fatal_markers)
+
+
 async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,novel_id,lux_tts,cancel_event=None,stats=None):
     """
     生成章节音频（LuxTTS-ONNX + DirectML GPU 后端）
@@ -1027,6 +1057,10 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
             log(f"⚠️ 章节生成任务被取消 (novel_name={novel_name}, novel_id={novel_id}, 阶段：初始化)")
             return False
 
+        if not chapter_role_list:
+            log(f"⚠️ 章节解析数据为空，无法生成音频 (novel_name={novel_name}, novel_id={novel_id})")
+            return False
+
         # 获取对应小说的旁白的声音
         narration_role = Role.select().where(
             (Role.novel_name == novel_name)&
@@ -1038,11 +1072,25 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
             log(f"⚠️ 章节生成任务被取消 (novel_name={novel_name}, novel_id={novel_id}, 阶段：获取旁白)")
             return False
 
+        if narration_role is None or not (narration_role.bind_audio_name or "").strip():
+            err_msg = f"小说《{novel_name}》的“旁白”角色未绑定参考音频，请先在角色管理中绑定旁白音频"
+            log_error(err_msg)
+            if stats is not None:
+                stats["fatal_error"] = err_msg
+            return False
+
         log(f"🎬 开始生成章节音频: {novel_name}, {novel_id}, 共 {len(chapter_role_list)} 句")
 
         narration_role_audio = RoleAudio.select().where(
             RoleAudio.role_name == narration_role.bind_audio_name
         ).get_or_none()
+        if narration_role_audio is None:
+            err_msg = f"找不到小说《{novel_name}》旁白绑定的音频角色: {narration_role.bind_audio_name}"
+            log_error(err_msg)
+            if stats is not None:
+                stats["fatal_error"] = err_msg
+            return False
+
         # 获取旁白音色：优先复用预加载/已缓存音色，否则按需编码并缓存
         narration_encode_start = time.time()
         narration_voice = None
@@ -1061,7 +1109,9 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
         narration_encode_seconds = time.time() - narration_encode_start
         log(f"旁白音色已就绪：小说角色={narration_role.role_name}，音频角色={narration_role_audio.role_name}，"
             f"用时={narration_encode_seconds:.2f}s")
-        chapter_name = "-".join(chapter_role_list[0].get('text').strip().split())
+        first_text = str((chapter_role_list[0] or {}).get("text") or "").strip()
+        chapter_name = "-".join(first_text.split()) if first_text else f"chapter-{novel_id}"
+        chapter_name = re.sub(r'[\\/:*?"<>|]+', '_', chapter_name)[:80] or f"chapter-{novel_id}"
 
         save_chapter_file_path = save_chapter_audio_path / f"{novel_id}-{chapter_name}.wav"
 
@@ -1251,6 +1301,8 @@ async def generate_chapter_audio(chapter_role_list,role_audio_id,novel_name,nove
     except Exception as e:
         log_error(f"generate_chapter_audio 生成章节音频失败 (novel_name={novel_name}, novel_id={novel_id}): {str(e)}")
         traceback.print_exc()
+        if stats is not None and _is_fatal_worker_error(e):
+            stats["fatal_error"] = str(e)
         return False
 
 async def generate_chapter_audio_test(chapter_role_list,role_audio_id,novel_name,server):
@@ -1427,11 +1479,133 @@ def _query_current_dedicated_vram_mb(cache_ttl: float = 10.0) -> Optional[float]
         return _GPU_MEM_CACHE.get("dedicated_mb")
 
 
-def get_gpu_resource_profile(model_loaded: bool = False, device: Optional[str] = None) -> Dict[str, Any]:
-    """返回当前 GPU 硬件与 LuxTTS 单模型显存/算力基准信息，供前端实时预估。"""
+def _query_system_memory_mb() -> Optional[Dict[str, float]]:
+    """查询主机物理内存与虚拟内存（提交上限）使用情况（MB）。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD),
+                ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        stat = MEMORYSTATUSEX(dwLength=ctypes.sizeof(MEMORYSTATUSEX))
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return None
+        to_mb = 1024.0 * 1024.0
+        total_commit = round(stat.ullTotalPageFile / to_mb, 1)
+        avail_commit = round(stat.ullAvailPageFile / to_mb, 1)
+        return {
+            "total_phys_mb": round(stat.ullTotalPhys / to_mb, 1),
+            "avail_phys_mb": round(stat.ullAvailPhys / to_mb, 1),
+            "total_commit_mb": total_commit,
+            "avail_commit_mb": avail_commit,
+            "used_commit_mb": round(max(0.0, total_commit - avail_commit), 1),
+        }
+    except Exception:
+        return None
+
+
+def _query_current_process_commit_mb() -> Optional[float]:
+    """查询当前 Python 进程的已提交私有内存（PrivateUsage，MB）。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.K32GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX),
+            wintypes.DWORD,
+        ]
+        k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+        pmc = PROCESS_MEMORY_COUNTERS_EX(cb=ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX))
+        if not k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+            return None
+        return round(pmc.PrivateUsage / (1024.0 * 1024.0), 1)
+    except Exception:
+        return None
+
+
+def _compute_commit_budget(
+    req_models: int,
+    has_base: bool,
+    device: Optional[str] = None,
+) -> tuple[int, Optional[Dict[str, Any]]]:
+    """根据当前系统可用虚拟内存（提交上限）计算安全的最大并发模型数。"""
+    sys_mem = _query_system_memory_mb()
+    if sys_mem is None:
+        return req_models, None
+
     resolved_device = (
         device or os.environ.get("LUXTTS_DEVICE") or load_config(config_path, "tts_device") or LUXTTS_DEVICE
     )
+    per_model_commit = CPU_PER_MODEL_COMMIT_MB if str(resolved_device).lower() == "cpu" else PER_MODEL_COMMIT_MB
+    avail_commit = float(sys_mem["avail_commit_mb"])
+    proc_priv = _query_current_process_commit_mb() or 0.0
+
+    if has_base:
+        # 主进程已经加载了一个模型；若尚未执行过推理，首次合成还会额外提交最多 ~1.7GB
+        main_headroom = max(0.0, per_model_commit - min(proc_priv, per_model_commit)) if proc_priv > 0 else 1700.0
+        budget_for_children = avail_commit - OS_COMMIT_RESERVE_MB - main_headroom
+        max_extra_children = max(0, int(budget_for_children // per_model_commit))
+        max_safe_models = 1 + max_extra_children
+    else:
+        main_headroom = 0.0
+        budget = avail_commit - OS_COMMIT_RESERVE_MB
+        max_safe_models = max(1, int(budget // per_model_commit))
+
+    safe_models = min(max(1, req_models), max(1, max_safe_models))
+    return safe_models, {
+        **sys_mem,
+        "per_model_commit_mb": per_model_commit,
+        "main_process_commit_mb": proc_priv,
+        "main_headroom_mb": round(main_headroom, 1),
+        "max_safe_models_by_mem": max(1, max_safe_models),
+    }
+
+
+def get_gpu_resource_profile(model_loaded: bool = False, device: Optional[str] = None) -> Dict[str, Any]:
+    """返回当前 GPU 硬件与 LuxTTS 单模型显存/算力/系统内存基准信息，供前端实时预估。"""
+    resolved_device = (
+        device or os.environ.get("LUXTTS_DEVICE") or load_config(config_path, "tts_device") or LUXTTS_DEVICE
+    )
+    sys_mem = _query_system_memory_mb() or {}
+    proc_priv = _query_current_process_commit_mb() if model_loaded else 0.0
+    per_model_commit = CPU_PER_MODEL_COMMIT_MB if str(resolved_device).lower() == "cpu" else PER_MODEL_COMMIT_MB
+    main_headroom = (
+        max(0.0, per_model_commit - min(proc_priv or 0.0, per_model_commit))
+        if model_loaded and (proc_priv or 0.0) > 0
+        else (1700.0 if model_loaded else 0.0)
+    )
+
     if str(resolved_device).lower() == "cpu":
         return {
             "device": "cpu",
@@ -1442,6 +1616,10 @@ def get_gpu_resource_profile(model_loaded: bool = False, device: Optional[str] =
             "per_model_vram_mb": 0.0,
             "model_loaded": bool(model_loaded),
             "gpu_util_by_threads": {},
+            "per_model_commit_mb": per_model_commit,
+            "main_process_commit_mb": proc_priv or 0.0,
+            "main_headroom_commit_mb": round(main_headroom, 1),
+            **sys_mem,
         }
 
     gpu_name, total_vram_mb = _detect_gpu_hardware()
@@ -1461,6 +1639,10 @@ def get_gpu_resource_profile(model_loaded: bool = False, device: Optional[str] =
         "per_model_vram_mb": PER_MODEL_VRAM_MB,
         "model_loaded": bool(model_loaded),
         "gpu_util_by_threads": {str(k): v for k, v in GPU_UTIL_BY_THREADS.items()},
+        "per_model_commit_mb": per_model_commit,
+        "main_process_commit_mb": proc_priv or 0.0,
+        "main_headroom_commit_mb": round(main_headroom, 1),
+        **sys_mem,
     }
 
 
@@ -1470,10 +1652,21 @@ def estimate_gpu_resources(
     model_loaded: bool = False,
     device: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """根据线程数（并发模型实例数）估算 GPU 显存占用与 GPU 使用率。"""
+    """根据线程数（并发模型实例数）估算 GPU 显存、系统提交内存占用与 GPU 使用率。"""
     profile = get_gpu_resource_profile(model_loaded=model_loaded, device=device)
     req_threads = max(1, int(thread_count or 1))
     effective_models = min(req_threads, max(1, int(chapter_count))) if chapter_count and chapter_count > 0 else req_threads
+
+    safe_by_mem, mem_budget = _compute_commit_budget(effective_models, bool(model_loaded), profile["device"])
+    rec_by_mem = mem_budget["max_safe_models_by_mem"] if mem_budget else effective_models
+    per_commit = float(profile.get("per_model_commit_mb") or PER_MODEL_COMMIT_MB)
+    main_headroom = float(profile.get("main_headroom_commit_mb") or 0.0)
+    additional_commit_mb = round(
+        (max(0, effective_models - 1) * per_commit + main_headroom)
+        if model_loaded
+        else (effective_models * per_commit),
+        1,
+    )
 
     if profile["device"] == "cpu":
         return {
@@ -1484,7 +1677,10 @@ def estimate_gpu_resources(
             "total_estimated_vram_mb": 0.0,
             "vram_usage_percent": 0.0,
             "estimated_gpu_util_percent": 0,
-            "recommended_max_threads": req_threads,
+            "additional_commit_mb": additional_commit_mb,
+            "recommended_max_threads_by_mem": rec_by_mem,
+            "recommended_max_threads": rec_by_mem,
+            "memory_exceeded": bool(mem_budget and effective_models > rec_by_mem),
         }
 
     per_model = float(profile["per_model_vram_mb"])
@@ -1499,7 +1695,8 @@ def estimate_gpu_resources(
     else:
         util_pct = 99
 
-    rec_max = int(max(1, (total_vram * 0.90 - sys_base) // per_model)) if total_vram > 0 else 4
+    rec_vram = int(max(1, (total_vram * 0.90 - sys_base) // per_model)) if total_vram > 0 else 4
+    rec_max = min(max(1, rec_vram), max(1, rec_by_mem))
     return {
         **profile,
         "requested_threads": req_threads,
@@ -1508,7 +1705,11 @@ def estimate_gpu_resources(
         "total_estimated_vram_mb": total_estimated_vram_mb,
         "vram_usage_percent": vram_pct,
         "estimated_gpu_util_percent": util_pct,
+        "additional_commit_mb": additional_commit_mb,
+        "recommended_max_threads_by_vram": max(1, rec_vram),
+        "recommended_max_threads_by_mem": max(1, rec_by_mem),
         "recommended_max_threads": max(1, rec_max),
+        "memory_exceeded": bool(mem_budget and effective_models > rec_by_mem),
     }
 
 
@@ -1519,6 +1720,7 @@ def _tts_worker_process_main(
     resp_queue,
     log_queue,
     mp_cancel_event,
+    dml_device_id: Optional[int] = None,
 ) -> None:
     """独立工作进程：加载专属 LuxTTS-ONNX 实例，真正并发合成章节音频。
 
@@ -1537,7 +1739,7 @@ def _tts_worker_process_main(
     model = None
     role_list: List[Dict[str, Any]] = []
     try:
-        model = create_luxtts_model(verbose=False)
+        model = create_luxtts_model(dml_device=dml_device_id, verbose=False)
         log("独立工作进程就绪（按需编码并缓存角色音色）")
         resp_queue.put(("ready", True, None))
     except Exception as exc:
@@ -1571,6 +1773,7 @@ def _tts_worker_process_main(
                 break
 
             try:
+                ch_stats: Dict[str, Any] = {}
                 ok = asyncio.run(
                     generate_chapter_audio(
                         parsed_list,
@@ -1579,8 +1782,10 @@ def _tts_worker_process_main(
                         novel_id,
                         model,
                         cancel_event=mp_cancel_event,
+                        stats=ch_stats,
                     )
                 )
+                fatal_err = ch_stats.get("fatal_error")
                 resp_queue.put((
                     "done",
                     {
@@ -1590,9 +1795,15 @@ def _tts_worker_process_main(
                         "novel_id": novel_id,
                         "thread_id": worker_id,
                         "cancelled": bool(mp_cancel_event.is_set()),
+                        "fatal": bool(fatal_err),
+                        "error": fatal_err,
                     },
                 ))
+                if fatal_err:
+                    log_error(f"检测到不可恢复错误，独立工作进程安全退出: {fatal_err}")
+                    break
             except Exception as exc:
+                fatal_flag = _is_fatal_worker_error(exc)
                 log_error(f"章节合成异常 (novel_id={novel_id}): {exc}")
                 resp_queue.put((
                     "done",
@@ -1604,8 +1815,11 @@ def _tts_worker_process_main(
                         "thread_id": worker_id,
                         "error": str(exc),
                         "cancelled": bool(mp_cancel_event.is_set()),
+                        "fatal": fatal_flag,
                     },
                 ))
+                if fatal_flag:
+                    break
     finally:
         close_luxtts_model(model)
         _worker_log_sink = None
@@ -1649,7 +1863,7 @@ async def run_multithread_chapters(
     """
     total_count = len(novel_items)
     if total_count == 0:
-        return {"success_count": 0, "fail_count": 0, "completed_chapters": [], "active_models": 0}
+        return {"success_count": 0, "fail_count": 0, "completed_chapters": [], "active_models": 0, "aborted": False}
 
     req_threads = max(1, int(thread_count or 1))
     active_models = min(req_threads, total_count)
@@ -1661,8 +1875,20 @@ async def run_multithread_chapters(
             await on_log(msg)
 
     has_base = base_server is not None and base_server != ""
+    safe_models, mem_info = _compute_commit_budget(active_models, has_base)
+    if safe_models < active_models:
+        avail_gb = float(mem_info["avail_commit_mb"]) / 1024.0
+        per_gb = float(mem_info["per_model_commit_mb"]) / 1024.0
+        await _emit(
+            f"⚠️ 系统可用虚拟内存仅 {avail_gb:.2f} GB，不足以同时运行 {active_models} 个模型进程"
+            f"（单模型进程约需 {per_gb:.2f} GB 虚拟内存），已自动调整为 {safe_models} 并发防止内存溢出崩溃；"
+            f"如需更高并发，请关闭占内存程序或增大 Windows 虚拟内存页面文件"
+        )
+        active_models = safe_models
+
     main_slot_id = 1 if has_base else None
     child_slot_ids = list(range(2, active_models + 1)) if has_base else list(range(1, active_models + 1))
+    dml_device_id = getattr(base_server, "dml_device_id", None) if has_base else None
 
     if has_base and base_role_list is None:
         base_role_list = await load_role_audio(novel_name, base_server)
@@ -1716,7 +1942,7 @@ async def run_multithread_chapters(
         resp_q = ctx.Queue()
         proc = ctx.Process(
             target=_tts_worker_process_main,
-            args=(wid, novel_name, req_q, resp_q, mp_log_queue, mp_cancel_event),
+            args=(wid, novel_name, req_q, resp_q, mp_log_queue, mp_cancel_event, dml_device_id),
             daemon=True,
         )
         proc.start()
@@ -1764,6 +1990,7 @@ async def run_multithread_chapters(
             item_novel_name = (getattr(novel, "novel_name", None) or novel_name or "").strip()
             ch_name = novel.chapter_names if novel.chapter_names else f"章节{novel.id}"
             await _emit(f"[线程-{thread_id}] 📋 领取任务: 第 {ch_idx}/{ch_total} 章 - [{item_novel_name}] {ch_name}")
+            fatal_stop = False
             try:
                 parsed = await _prepare_chapter(novel)
                 if cancel_event is not None and cancel_event.is_set():
@@ -1774,10 +2001,15 @@ async def run_multithread_chapters(
                     await _handle_result(res, novel)
                     break
                 await _emit(f"[线程-{thread_id}] 🔊 正在生成音频: 第 {ch_idx}/{ch_total} 章 - [{item_novel_name}] {ch_name}")
+                ch_stats: Dict[str, Any] = {}
                 flag = await generate_chapter_audio(
-                    parsed, base_role_list, item_novel_name, novel.id, base_server, cancel_event=cancel_event
+                    parsed, base_role_list, item_novel_name, novel.id, base_server,
+                    cancel_event=cancel_event, stats=ch_stats,
                 )
                 cancelled = bool(cancel_event is not None and cancel_event.is_set())
+                fatal_err = ch_stats.get("fatal_error")
+                if fatal_err:
+                    fatal_stop = True
                 if flag and not cancelled:
                     await _emit(f"[线程-{thread_id}] ✅ 完成: 第 {ch_idx}/{ch_total} 章 - {ch_name}")
                 elif cancelled:
@@ -1791,8 +2023,11 @@ async def run_multithread_chapters(
                     "novel_id": novel.id,
                     "thread_id": thread_id,
                     "cancelled": cancelled,
+                    "fatal": fatal_stop,
+                    "error": fatal_err,
                 }
             except Exception as exc:
+                fatal_stop = _is_fatal_worker_error(exc)
                 await _emit(f"[线程-{thread_id}] ❌ 出错: 第 {ch_idx}/{ch_total} 章 - {ch_name}, 错误: {exc}")
                 log_error(f"[线程-{thread_id}] 出错: {exc}")
                 res = {
@@ -1801,11 +2036,15 @@ async def run_multithread_chapters(
                     "chapter": ch_name,
                     "novel_id": novel.id,
                     "thread_id": thread_id,
+                    "fatal": fatal_stop,
                     "error": str(exc),
                 }
             finally:
                 task_queue.task_done()
             await _handle_result(res, novel)
+            if fatal_stop:
+                await _emit(f"[线程-{thread_id}] 🛑 检测到不可恢复错误，停止主进程工作线程以避免后续章节无效失败")
+                break
 
     async def _child_slot_worker(thread_id: int) -> None:
         state = children[thread_id]
@@ -1821,6 +2060,9 @@ async def run_multithread_chapters(
         await _emit(f"[线程-{thread_id}] ✅ 独立模型进程就绪，开始领取章节任务")
 
         while not (cancel_event is not None and cancel_event.is_set()):
+            if not proc.is_alive():
+                await _emit(f"[线程-{thread_id}] 🛑 独立模型进程已退出 (exitcode={proc.exitcode})，线程退出")
+                break
             try:
                 item = task_queue.get_nowait()
             except queue.Empty:
@@ -1832,6 +2074,7 @@ async def run_multithread_chapters(
             item_novel_name = (getattr(novel, "novel_name", None) or novel_name or "").strip()
             ch_name = novel.chapter_names if novel.chapter_names else f"章节{novel.id}"
             await _emit(f"[线程-{thread_id}] 📋 领取任务: 第 {ch_idx}/{ch_total} 章 - [{item_novel_name}] {ch_name}")
+            worker_broken = False
             try:
                 parsed = await _prepare_chapter(novel)
                 if cancel_event is not None and cancel_event.is_set():
@@ -1851,6 +2094,8 @@ async def run_multithread_chapters(
                     }
                 elif done_msg[0] == "done":
                     res = done_msg[1]
+                    if res.get("fatal"):
+                        worker_broken = True
                     if res.get("success"):
                         await _emit(f"[线程-{thread_id}] ✅ 完成: 第 {ch_idx}/{ch_total} 章 - {ch_name}")
                     elif res.get("cancelled"):
@@ -1859,20 +2104,25 @@ async def run_multithread_chapters(
                         await _emit(f"[线程-{thread_id}] ❌ 失败: 第 {ch_idx}/{ch_total} 章 - {ch_name}")
                 else:
                     err = done_msg[1] if len(done_msg) > 1 else "未知进程错误"
+                    worker_broken = True
                     await _emit(f"[线程-{thread_id}] ❌ 子进程异常: {err}")
                     res = {
                         "success": False, "chapter_index": ch_idx, "chapter": ch_name,
-                        "novel_id": novel.id, "thread_id": thread_id, "error": err,
+                        "novel_id": novel.id, "thread_id": thread_id, "error": err, "fatal": True,
                     }
             except Exception as exc:
+                worker_broken = _is_fatal_worker_error(exc)
                 await _emit(f"[线程-{thread_id}] ❌ 出错: 第 {ch_idx}/{ch_total} 章 - {ch_name}, 错误: {exc}")
                 res = {
                     "success": False, "chapter_index": ch_idx, "chapter": ch_name,
-                    "novel_id": novel.id, "thread_id": thread_id, "error": str(exc),
+                    "novel_id": novel.id, "thread_id": thread_id, "error": str(exc), "fatal": worker_broken,
                 }
             finally:
                 task_queue.task_done()
             await _handle_result(res, novel)
+            if worker_broken or not proc.is_alive():
+                await _emit(f"[线程-{thread_id}] 🛑 独立模型进程已停止，退出工作线程（剩余章节交由其他存活线程处理）")
+                break
 
     try:
         workers = []
@@ -1899,11 +2149,17 @@ async def run_multithread_chapters(
             stop_drainer.set()
             await drainer_task
 
+    unprocessed = task_queue.qsize()
+    aborted = bool(unprocessed > 0 and not (cancel_event is not None and cancel_event.is_set()))
+    if aborted:
+        await _emit(f"❌ 所有并发工作线程已提前退出，剩余 {unprocessed} 个章节保留为待生成状态")
+
     return {
         "success_count": success_count,
         "fail_count": fail_count,
         "completed_chapters": completed_chapters,
         "active_models": active_models,
+        "aborted": aborted,
     }
 
 

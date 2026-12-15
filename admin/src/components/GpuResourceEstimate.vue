@@ -57,14 +57,36 @@
         </div>
       </div>
 
+      <div v-if="totalCommitMb > 0" class="gpu-metric">
+        <div class="metric-row">
+          <span class="metric-label">预计系统虚拟内存占用</span>
+          <span class="metric-value">
+            <strong>{{ formatGb(projectedCommitMb) }}</strong>
+            / {{ formatGb(totalCommitMb) }} ({{ commitPercent }}%)
+          </span>
+        </div>
+        <el-progress
+          :percentage="commitPercent"
+          :status="commitStatus"
+          :stroke-width="8"
+          :show-text="false"
+        />
+        <div class="metric-sub">
+          当前剩余可用 {{ formatGb(availCommitMb) }} · 本次预计新增 {{ formatGb(neededAdditionalCommitMb) }}（单并发进程约 {{ formatGb(perModelCommitMb) }}，当前安全上限 {{ maxSafeModelsByMem }} 并发）
+        </div>
+      </div>
+
       <div v-if="isVramExceeded" class="gpu-warn gpu-warn-danger">
         ⚠️ 预计总显存已超过物理显存上限，建议将线程数控制在 {{ recommendedMaxThreads }} 以内。
+      </div>
+      <div v-else-if="isCommitExceeded" class="gpu-warn gpu-warn-danger">
+        ⚠️ 当前系统可用虚拟内存仅 {{ formatGb(availCommitMb) }}，不足以同时运行 {{ effectiveModels }} 个独立模型进程（预计还需 {{ formatGb(neededAdditionalCommitMb) }}）。实际执行时后台将自动限制并发不超过 {{ maxSafeModelsByMem }} 以防内存溢出；如需更高并发，请关闭占内存程序或增大 Windows 虚拟内存页面文件。
       </div>
       <div v-else-if="isVramTight" class="gpu-warn gpu-warn-warning">
         ⚠️ 预计显存占用超过 90%，建议不超过 {{ recommendedMaxThreads }} 个并发模型。
       </div>
       <div v-else-if="effectiveModels >= 4" class="gpu-warn gpu-warn-info">
-        💡 并发 ≥ 3 时 GPU 算力通常已接近饱和（~96%+），继续增大线程数提升有限，显存开销仍线性增加。
+        💡 并发 ≥ 3 时 GPU 算力通常已接近饱和（~96%+），继续增大线程数提升有限，显存与内存开销仍线性增加。
       </div>
     </template>
   </div>
@@ -111,6 +133,46 @@ const perModelVramMb = computed(() => Number(props.gpuInfo?.per_model_vram_mb ??
 const systemBaseVramMb = computed(() => Number(props.gpuInfo?.system_base_vram_mb ?? 2350))
 const totalVramMb = computed(() => Number(props.gpuInfo?.total_vram_mb ?? 0))
 
+const totalCommitMb = computed(() => Number(props.gpuInfo?.total_commit_mb ?? 0))
+const availCommitMb = computed(() => Number(props.gpuInfo?.avail_commit_mb ?? 0))
+const perModelCommitMb = computed(() => Number(props.gpuInfo?.per_model_commit_mb ?? 3550))
+const modelLoaded = computed(() => Boolean(props.gpuInfo?.model_loaded))
+const mainHeadroomCommitMb = computed(() => Number(props.gpuInfo?.main_headroom_commit_mb ?? (modelLoaded.value ? 1700 : 0)))
+
+const neededAdditionalCommitMb = computed(() => {
+  if (modelLoaded.value) {
+    return Math.round(Math.max(0, effectiveModels.value - 1) * perModelCommitMb.value + mainHeadroomCommitMb.value)
+  }
+  return Math.round(effectiveModels.value * perModelCommitMb.value)
+})
+
+const usedCommitMb = computed(() => Math.max(0, totalCommitMb.value - availCommitMb.value))
+const projectedCommitMb = computed(() => Math.round(usedCommitMb.value + neededAdditionalCommitMb.value))
+const commitPercent = computed(() => {
+  if (totalCommitMb.value <= 0) return 0
+  return Math.min(100, Math.round((projectedCommitMb.value / totalCommitMb.value) * 1000) / 10)
+})
+
+const maxSafeModelsByMem = computed(() => {
+  if (totalCommitMb.value <= 0 || perModelCommitMb.value <= 0) return 4
+  const reserve = 600
+  if (modelLoaded.value) {
+    const budget = availCommitMb.value - reserve - mainHeadroomCommitMb.value
+    return Math.max(1, 1 + Math.max(0, Math.floor(budget / perModelCommitMb.value)))
+  }
+  return Math.max(1, Math.floor((availCommitMb.value - reserve) / perModelCommitMb.value))
+})
+
+const isCommitExceeded = computed(
+  () => totalCommitMb.value > 0 && effectiveModels.value > maxSafeModelsByMem.value
+)
+
+const commitStatus = computed(() => {
+  if (isCommitExceeded.value || commitPercent.value >= 95) return 'exception'
+  if (commitPercent.value >= 85) return 'warning'
+  return ''
+})
+
 const modelsVramMb = computed(() => {
   if (isCpu.value) return 0
   return Math.round(effectiveModels.value * perModelVramMb.value)
@@ -137,8 +199,9 @@ const estimatedGpuUtil = computed(() => {
 })
 
 const recommendedMaxThreads = computed(() => {
-  if (isCpu.value || totalVramMb.value <= 0 || perModelVramMb.value <= 0) return 4
-  return Math.max(1, Math.floor((totalVramMb.value * 0.9 - systemBaseVramMb.value) / perModelVramMb.value))
+  if (isCpu.value || totalVramMb.value <= 0 || perModelVramMb.value <= 0) return maxSafeModelsByMem.value
+  const recVram = Math.max(1, Math.floor((totalVramMb.value * 0.9 - systemBaseVramMb.value) / perModelVramMb.value))
+  return Math.min(recVram, maxSafeModelsByMem.value)
 })
 
 const isVramExceeded = computed(
@@ -161,7 +224,7 @@ const utilStatus = computed(() => {
 })
 
 const tagType = computed(() => {
-  if (isVramExceeded.value) return 'danger'
+  if (isVramExceeded.value || isCommitExceeded.value) return 'danger'
   if (isVramTight.value || estimatedGpuUtil.value >= 95) return 'warning'
   return 'primary'
 })

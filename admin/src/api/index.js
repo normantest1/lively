@@ -3,7 +3,7 @@ import { ElMessage } from 'element-plus'
 
 const apiClient = axios.create({
   baseURL: '/api',
-  timeout: 10000,
+  timeout: 90000,
   headers: {
     'Content-Type': 'application/json'
   }
@@ -80,17 +80,23 @@ export default {
     const params = novelName ? { novel_name: novelName } : {}
     return apiClient.get('/novel/pending-parse-count', { params }).then(res => res.data)
   },
-  batchGenerateNovel(novelName, chapterCount, threadCount = 2, generateAll = false, autoShutdown = false) {
+  batchGenerateNovel(novelName, chapterCount, threadCount = 2, generateAll = false, autoShutdown = false, novelNames = null) {
     const params = {
       chapter_count: chapterCount,
       thread_count: threadCount,
-      generate_all: Boolean(generateAll),
+      generate_all: Boolean(generateAll) && !(Array.isArray(novelNames) && novelNames.length > 0),
       auto_shutdown: Boolean(autoShutdown)
     }
-    if (!generateAll && novelName) {
+    let body = null
+    if (Array.isArray(novelNames) && novelNames.length > 0) {
+      body = { novel_names: novelNames }
+    } else if (!generateAll && novelName) {
       params.novel_name = novelName
     }
-    return apiClient.post('/novels/batch-generate', null, { params }).then(res => res.data)
+    return apiClient.post('/novels/batch-generate', body, { params }).then(res => res.data)
+  },
+  getBatchGenerateStatus() {
+    return apiClient.get('/novels/batch-generate/status', { silent: true }).then(res => res.data)
   },
   
   getNovelChapterStats() {

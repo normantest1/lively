@@ -6,7 +6,7 @@ from pathlib import Path
 from starlette.middleware.cors import CORSMiddleware
 from bean.beans import RoleAudio, Role, Novel, get_db, NovelName
 from logger import init_logger, log, log_error, close_logger
-from fastapi import FastAPI, HTTPException, status, Query, UploadFile, WebSocket
+from fastapi import Body, FastAPI, HTTPException, status, Query, UploadFile, WebSocket
 from pydantic import BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 from fastapi.staticfiles import StaticFiles
@@ -197,8 +197,25 @@ class PaginatedNovelNameResponse(BaseModel):
     items: List[NovelNameResponse]
     total: int
 
+class BatchGenerateRequest(BaseModel):
+    novel_names: Optional[List[str]] = None
+
 server = ""
 model_lock = asyncio.Lock()
+batch_generate_lock = asyncio.Lock()
+batch_generate_task: Optional[asyncio.Task] = None
+batch_generate_status = {
+    "running": False,
+    "mode": "",
+    "novel_names": [],
+    "current_novel": "",
+    "current_novel_index": 0,
+    "total_novels": 0,
+    "completed_chapters": 0,
+    "total_chapters": 0,
+    "success_count": 0,
+    "fail_count": 0,
+}
 
 # ============ 看门狗启动恢复功能 ============
 def cleanup_temp_wavs():
@@ -374,6 +391,12 @@ async def lifespan(app: FastAPI):
     yield
 
     # 关闭时执行
+    if batch_generate_task is not None and not batch_generate_task.done():
+        batch_generate_task.cancel()
+        try:
+            await batch_generate_task
+        except asyncio.CancelledError:
+            pass
     stop_scheduler()
     if not db.is_closed():
         print("Shutting down, closing database...")
@@ -753,215 +776,346 @@ def get_pending_parse_count(novel_name: Optional[str] = Query(default=None, desc
         return 0
 
 
-@app.post("/api/novels/batch-generate")
-async def batch_generate_novel(
-    novel_name: Optional[str] = Query(default=None, description="小说名称（为空或开启generate_all时按导入顺序批量生成）"),
-    chapter_count: int = Query(..., ge=1, description="章节数"),
-    thread_count: int = Query(default=2, ge=1, description="线程数"),
-    generate_all: bool = Query(default=False, description="是否按导入顺序批量生成"),
-    auto_shutdown: bool = Query(default=False, description="任务完成后是否自动关机"),
-):
-    """批量生成小说音频 - 多线程队列模式
+def _normalize_ordered_novel_names(raw_names: Optional[List[str]]) -> List[str]:
+    """清洗并去重顺序小说列表，同时保留原有顺序。"""
+    ordered: List[str] = []
+    seen = set()
+    for raw in raw_names or []:
+        cleaned = (raw or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    return ordered
 
-    参数：
-    - novel_name: 小说名称（为空或 generate_all=True 时按导入顺序批量生成）
-    - chapter_count: 生成的章节数
-    - thread_count: 线程数
-    - generate_all: 是否按导入顺序批量生成
-    - auto_shutdown: 完成后是否自动关机
 
-    功能：
-    1. 接收参数并打印
-    2. 实时发送日志到前端
-    3. 使用多线程队列模式并发生成音频
-    """
-    target_novel_name = None if (generate_all or not (novel_name or "").strip()) else novel_name.strip()
-    mode_label = "按导入顺序批量生成（按创建时间升序）" if target_novel_name is None else f"指定小说: {target_novel_name}"
+def _query_pending_chapters_for_stage(stage_novel_name: Optional[str], limit_count: int) -> List[Novel]:
+    """按创建时间与ID升序查询某个阶段待生成的章节。"""
+    query = Novel.select().where(Novel.current_state == 2)
+    if stage_novel_name is not None:
+        query = query.where(Novel.novel_name == stage_novel_name)
+    return list(query.order_by(Novel.create_time.asc(), Novel.id.asc()).limit(limit_count))
 
-    print("=" * 80)
-    print("🎯 批量生成任务开始")
-    print("=" * 80)
-    log("=" * 80)
-    log("🎯 批量生成任务开始")
-    print(f"📖 生成模式: {mode_label}")
-    log(f"📖 生成模式: {mode_label}")
-    print(f"📑 总章节数: {chapter_count}")
-    log(f"📑 总章节数: {chapter_count}")
-    print(f"🧵 线程数: {thread_count}")
-    log(f"🧵 线程数: {thread_count}")
-    print(f"🔌 完成后自动关机: {auto_shutdown}")
-    log(f"🔌 完成后自动关机: {auto_shutdown}")
-    print("=" * 80)
-    log("=" * 80)
 
-    async def log_to_frontend(message):
-        """将日志消息发送到WebSocket前端"""
-        try:
-            await manager.send_message(message + "\n")
-        except Exception as e:
-            print(f"发送日志到前端失败: {e}")
-            log(f"发送日志到前端失败: {e}")
-            log_error(f"发送日志到前端失败: {str(e)}")
-
-    await log_to_frontend("=" * 60)
-    await log_to_frontend("🎯 批量生成任务开始")
-    await log_to_frontend("=" * 60)
-    await log_to_frontend(f"📖 生成模式: {mode_label}")
-    await log_to_frontend(f"📑 总章节数: {chapter_count}")
-    await log_to_frontend(f"🧵 线程数: {thread_count}")
-    await log_to_frontend("=" * 60)
-    
+async def _send_batch_ws_log(message: str) -> None:
+    """仅推送日志到 WebSocket 前端（由调用方自行落盘和打印，避免重复记录）。"""
     try:
-        print("🔍 查询数据库获取待生成的章节...")
-        log("🔍 查询数据库获取待生成的章节...")
-        await log_to_frontend("🔍 正在查询数据库...")
-        
-        if target_novel_name is not None:
-            novels = Novel.select().where(
-                Novel.novel_name == target_novel_name,
-                Novel.current_state == 2
-            ).limit(chapter_count)
-        else:
-            novels = Novel.select().where(
-                Novel.current_state == 2
-            ).order_by(Novel.create_time.asc(), Novel.id.asc()).limit(chapter_count)
-        
-        novel_list = list(novels)
-        total_count = len(novel_list)
-        
-        print(f"📊 查询结果: 共 {total_count} 个待生成的章节")
-        log(f"📊 查询结果: 共 {total_count} 个待生成的章节")
-        await log_to_frontend(f"📊 查询结果: 共 {total_count} 个待生成的章节")
-        
-        if total_count == 0:
-            print("⚠️ 没有找到待生成的章节，任务结束")
-            log("⚠️ 没有找到待生成的章节，任务结束")
-            if auto_shutdown:
-                log("⏭️ 无待生成章节，跳过自动关机")
-            await log_to_frontend("⚠️ 没有找到待生成的章节，任务结束")
-            return {
-                "message": "没有找到待生成的章节",
-                "novel_name": target_novel_name or "",
-                "generate_all": target_novel_name is None,
-                "chapter_count": 0,
-                "auto_shutdown": auto_shutdown,
-                "shutdown_triggered": False,
-                "status": "warning"
-            }
+        await manager.send_message(message + "\n")
+    except Exception as e:
+        print(f"发送日志到前端失败: {e}")
+        log(f"发送日志到前端失败: {e}")
+        log_error(f"发送日志到前端失败: {str(e)}")
 
-        base_server = server if server != "" else None
-        load_role_list = None
-        if base_server is not None:
-            print("🎭 正在加载角色音频列表...")
-            log("🎭 正在加载角色音频列表...")
-            await log_to_frontend("🎭 正在加载角色音频列表...")
 
-            load_role_list = await load_role_audio(target_novel_name or "", base_server)
-            print(f"🎭 角色音频列表加载完成，共 {len(load_role_list)} 个角色")
-            log(f"🎭 角色音频列表加载完成，共 {len(load_role_list)} 个角色")
-            await log_to_frontend(f"🎭 角色音频列表加载完成，共 {len(load_role_list)} 个角色")
-        
-        print("=" * 80)
-        print("🎬 开始多模型并发生成音频任务")
-        print(f"   📖 生成模式: {mode_label}")
-        print(f"   📑 总章节数: {total_count}")
-        print(f"   🧵 线程数（并发模型数）: {min(max(1, thread_count), total_count)}")
-        print("=" * 80)
-        
-        await log_to_frontend("=" * 60)
-        await log_to_frontend("🎬 开始多模型并发生成音频任务")
-        await log_to_frontend(f"   📖 生成模式: {mode_label}")
-        await log_to_frontend(f"   📑 总章节数: {total_count}")
-        await log_to_frontend(f"   🧵 线程数（并发模型数）: {min(max(1, thread_count), total_count)}")
-        await log_to_frontend("=" * 60)
+async def _log_batch_message(message: str) -> None:
+    """统一输出到控制台、日志文件与 WebSocket 前端。"""
+    print(message)
+    log(message)
+    await _send_batch_ws_log(message)
 
-        novel_items = [
-            {"novel": novel, "index": idx, "total": total_count}
-            for idx, novel in enumerate(novel_list, 1)
-        ]
+
+async def _run_batch_generate_background(
+    stages: List[dict],
+    mode_label: str,
+    ordered_novel_names: List[str],
+    target_novel_name: Optional[str],
+    chapter_count: int,
+    thread_count: int,
+    auto_shutdown: bool,
+) -> None:
+    """后台顺序执行各小说的多线程音频生成任务。"""
+    global server
+    total_success = 0
+    total_fail = 0
+    max_active_models = 0
+    remaining_quota = chapter_count
+    cached_server = None
+    cached_role_list = None
+    was_cancelled = False
+    aborted = False
+
+    try:
+        await _log_batch_message("=" * 60)
+        await _log_batch_message("🎯 后台批量生成任务开始")
+        await _log_batch_message(f"📖 生成模式: {mode_label}")
+        if ordered_novel_names:
+            seq_preview = " -> ".join(f"{idx}.《{name}》" for idx, name in enumerate(ordered_novel_names, 1))
+            await _log_batch_message(f"📚 顺序小说队列: {seq_preview}")
+        await _log_batch_message(f"📑 章节配额: {chapter_count}")
+        await _log_batch_message(f"🧵 线程数: {thread_count}")
+        await _log_batch_message(f"🔌 完成后自动关机: {auto_shutdown}")
+        await _log_batch_message("=" * 60)
 
         async def on_chapter_done(result, novel):
             if result.get("success"):
                 novel.current_state = 3
                 novel.save()
+                batch_generate_status["success_count"] += 1
+            else:
+                batch_generate_status["fail_count"] += 1
+            batch_generate_status["completed_chapters"] += 1
 
-        summary = await run_multithread_chapters(
-            novel_items=novel_items,
-            novel_name=target_novel_name or "",
-            thread_count=thread_count,
-            base_server=base_server,
-            base_role_list=load_role_list,
-            parse_chapter_fn=lambda n: parse_novel_data_bind_role_audio(
-                n.section_data_json,
-                n.after_analysis_data_json,
-                n.novel_name,
-            ),
-            on_log=log_to_frontend,
-            on_chapter_done=on_chapter_done,
-        )
+        total_stages = len(stages)
+        for stage_idx, stage in enumerate(stages, 1):
+            if remaining_quota <= 0:
+                await _log_batch_message(f"⏹️ 总章节配额 ({chapter_count} 章) 已用完，后续小说不再生成")
+                break
 
-        success_count = summary["success_count"]
-        fail_count = summary["fail_count"]
-        
-        print("=" * 80)
-        print("🏁 所有并发模型任务执行完成")
-        print("📊 执行结果统计:")
-        print(f"   ✅ 成功: {success_count} 个章节")
-        print(f"   ❌ 失败: {fail_count} 个章节")
-        print(f"   📈 总计: {success_count + fail_count} 个章节")
-        print("=" * 80)
-        
-        log("=" * 80)
-        log("🏁 所有并发模型任务执行完成")
-        log("📊 执行结果统计:")
-        log(f"   ✅ 成功: {success_count} 个章节")
-        log(f"   ❌ 失败: {fail_count} 个章节")
-        log(f"   📈 总计: {success_count + fail_count} 个章节")
-        log("=" * 80)
-        
-        await log_to_frontend("=" * 60)
-        await log_to_frontend("🏁 所有并发模型任务执行完成")
-        await log_to_frontend("📊 执行结果统计:")
-        await log_to_frontend(f"   ✅ 成功: {success_count} 个章节")
-        await log_to_frontend(f"   ❌ 失败: {fail_count} 个章节")
-        await log_to_frontend(f"   📈 总计: {success_count + fail_count} 个章节")
-        await log_to_frontend("=" * 60)
-        
-        print("🎉 批量生成任务完成")
-        log("🎉 批量生成任务完成")
-        await log_to_frontend("🎉 批量生成任务完成！")
+            stage_novel_name = stage["novel_name"]
+            stage_label = stage["label"]
+            batch_generate_status["current_novel"] = stage_label
+            batch_generate_status["current_novel_index"] = stage_idx
 
-        shutdown_info = {"triggered": False}
-        if auto_shutdown:
-            shutdown_desc = "按导入顺序批量音频生成" if target_novel_name is None else f"小说《{target_novel_name}》批量音频生成"
-            shutdown_info = schedule_system_shutdown(
-                delay_seconds=60,
-                reason=f"{shutdown_desc}已完成，系统将在60秒后自动关机",
+            novel_list = _query_pending_chapters_for_stage(stage_novel_name, remaining_quota)
+            stage_count = len(novel_list)
+
+            if stage_count == 0:
+                if total_stages > 1:
+                    await _log_batch_message(
+                        f"⏭️ [顺序队列 {stage_idx}/{total_stages}] 小说《{stage_label}》当前没有待生成章节，跳过"
+                    )
+                else:
+                    await _log_batch_message("⚠️ 没有找到待生成的章节，任务结束")
+                continue
+
+            current_server = server if server != "" else None
+            if current_server is not None:
+                if current_server is not cached_server:
+                    await _log_batch_message("🎭 正在加载角色音频列表...")
+                    cached_role_list = await load_role_audio(stage_novel_name or "", current_server)
+                    cached_server = current_server
+                    await _log_batch_message(f"🎭 角色音频列表加载完成，共 {len(cached_role_list)} 个角色")
+            else:
+                cached_server = None
+                cached_role_list = None
+
+            if total_stages > 1:
+                await _log_batch_message(
+                    f"📘 [顺序队列 {stage_idx}/{total_stages}] 开始多线程生成小说: 《{stage_label}》"
+                    f" | 待生成 {stage_count} 章 | 并发模型数 {min(max(1, thread_count), stage_count)}"
+                )
+            else:
+                await _log_batch_message(
+                    f"🎬 开始多模型并发生成音频任务 | 模式: {mode_label} | 章节数: {stage_count}"
+                    f" | 并发模型数: {min(max(1, thread_count), stage_count)}"
+                )
+
+            novel_items = [
+                {"novel": novel, "index": idx, "total": stage_count}
+                for idx, novel in enumerate(novel_list, 1)
+            ]
+
+            summary = await run_multithread_chapters(
+                novel_items=novel_items,
+                novel_name=stage_novel_name or "",
+                thread_count=thread_count,
+                base_server=current_server,
+                base_role_list=cached_role_list,
+                parse_chapter_fn=lambda n: parse_novel_data_bind_role_audio(
+                    n.section_data_json,
+                    n.after_analysis_data_json,
+                    n.novel_name,
+                ),
+                on_log=_send_batch_ws_log,
+                on_chapter_done=on_chapter_done,
             )
 
-        return {
-            "message": "批量生成任务已完成",
-            "novel_name": target_novel_name or "",
-            "generate_all": target_novel_name is None,
-            "chapter_count": total_count,
-            "success_count": success_count,
-            "fail_count": fail_count,
-            "active_models": summary["active_models"],
-            "auto_shutdown": auto_shutdown,
-            "shutdown_triggered": bool(shutdown_info.get("triggered")),
-            "status": "success"
-        }
-        
+            s_count = summary["success_count"]
+            f_count = summary["fail_count"]
+            processed_stage = s_count + f_count
+            total_success += s_count
+            total_fail += f_count
+            max_active_models = max(max_active_models, summary.get("active_models", 0))
+            remaining_quota -= processed_stage
+
+            if total_stages > 1:
+                await _log_batch_message(
+                    f"✅ [顺序队列 {stage_idx}/{total_stages}] 小说《{stage_label}》生成完成: "
+                    f"成功 {s_count} 章, 失败 {f_count} 章"
+                )
+
+            if summary.get("aborted"):
+                aborted = True
+                await _log_batch_message("🛑 检测到并发引擎因致命错误或资源不足提前中止，停止继续执行后续小说")
+                break
+
+        total_processed = total_success + total_fail
+        await _log_batch_message("=" * 60)
+        await _log_batch_message("🏁 所有后台批量生成任务执行完成")
+        await _log_batch_message(f"📊 执行结果统计: 成功 {total_success} 章, 失败 {total_fail} 章, 总计 {total_processed} 章")
+        await _log_batch_message("=" * 60)
+
+        if auto_shutdown:
+            if aborted:
+                await _log_batch_message("⚠️ 任务因致命错误提前中止，跳过自动关机")
+            elif total_processed > 0:
+                if ordered_novel_names:
+                    shutdown_desc = f"按顺序批量生成 {len(ordered_novel_names)} 本小说"
+                elif target_novel_name is None:
+                    shutdown_desc = "按导入顺序批量音频生成"
+                else:
+                    shutdown_desc = f"小说《{target_novel_name}》批量音频生成"
+                schedule_system_shutdown(
+                    delay_seconds=60,
+                    reason=f"{shutdown_desc}已完成，系统将在60秒后自动关机",
+                )
+            else:
+                log("⏭️ 无待生成章节，跳过自动关机")
+
+    except asyncio.CancelledError:
+        was_cancelled = True
+        await _log_batch_message("⚠️ 后台批量生成任务已取消")
+        raise
     except Exception as e:
-        print(f"❌ 批量生成小说时出错: {str(e)}")
-        log(f"❌ 批量生成小说时出错: {str(e)}")
-        log_error(f"❌ 批量生成小说时出错: {str(e)}")
-        await log_to_frontend(f"❌ 批量生成小说时出错: {str(e)}")
+        log_error(f"❌ 后台批量生成小说时出错: {str(e)}")
         traceback.print_exc()
-        return {
-            "message": f"批量生成失败: {str(e)}",
-            "status": "error"
-        }
+        await _log_batch_message(f"❌ 后台批量生成小说时出错: {str(e)}")
+    finally:
+        batch_generate_status["running"] = False
+        batch_generate_status["current_novel"] = ""
+        batch_generate_status["current_novel_index"] = 0
+        if not was_cancelled:
+            log("🎉 批量生成后台执行器退出")
+
+
+@app.get("/api/novels/batch-generate/status")
+async def get_batch_generate_status():
+    """获取当前后台批量生成任务状态。"""
+    mt_status = get_multithread_generate_task_status()
+    return {
+        **batch_generate_status,
+        "scheduler_running": bool(mt_status.get("running")),
+        "scheduler_job_id": mt_status.get("current_job_id"),
+        "status": "success",
+    }
+
+
+@app.post("/api/novels/batch-generate")
+async def batch_generate_novel(
+    novel_name: Optional[str] = Query(default=None, description="小说名称（为空或开启generate_all时按导入顺序批量生成）"),
+    novel_names: Optional[List[str]] = Query(default=None, description="按顺序生成的小说名称列表"),
+    chapter_count: int = Query(..., ge=1, description="章节数"),
+    thread_count: int = Query(default=2, ge=1, description="线程数"),
+    generate_all: bool = Query(default=False, description="是否按导入顺序批量生成"),
+    auto_shutdown: bool = Query(default=False, description="任务完成后是否自动关机"),
+    payload: Optional[BatchGenerateRequest] = Body(default=None),
+):
+    """批量生成小说音频 - 后台多线程队列模式
+
+    支持三种模式：
+    1. 按顺序生成多本小说（传入 novel_names，依次对每本小说多线程生成，前一本完成后再生成下一本）
+    2. 指定单本小说（传入 novel_name）
+    3. 按导入顺序批量生成（generate_all=True 或所有小说参数为空）
+    """
+    global batch_generate_task
+
+    raw_novel_names = (payload.novel_names if payload and payload.novel_names is not None else None)
+    if raw_novel_names is None:
+        raw_novel_names = novel_names
+    ordered_novel_names = _normalize_ordered_novel_names(raw_novel_names)
+
+    if generate_all and ordered_novel_names:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="按导入顺序批量生成与按顺序生成指定小说不能同时启用",
+        )
+
+    is_sequential = len(ordered_novel_names) > 0
+    target_novel_name = None if (generate_all or is_sequential or not (novel_name or "").strip()) else novel_name.strip()
+
+    if is_sequential:
+        mode = "sequential"
+        mode_label = f"按顺序生成小说（共 {len(ordered_novel_names)} 本）"
+        stages = [{"novel_name": name, "label": name} for name in ordered_novel_names]
+    elif target_novel_name is not None:
+        mode = "single"
+        mode_label = f"指定小说: {target_novel_name}"
+        stages = [{"novel_name": target_novel_name, "label": target_novel_name}]
+    else:
+        mode = "all"
+        mode_label = "按导入顺序批量生成（按创建时间升序）"
+        stages = [{"novel_name": None, "label": "按导入顺序全部小说"}]
+
+    async with batch_generate_lock:
+        mt_status = get_multithread_generate_task_status()
+        if batch_generate_status["running"] or mt_status.get("running"):
+            return {
+                "message": "已有音频生成任务正在后台运行，请等待当前任务完成后再试",
+                "novel_name": target_novel_name or "",
+                "novel_names": ordered_novel_names,
+                "sequential_mode": is_sequential,
+                "generate_all": mode == "all",
+                "chapter_count": 0,
+                "auto_shutdown": auto_shutdown,
+                "shutdown_triggered": False,
+                "status": "warning",
+            }
+
+        if is_sequential:
+            total_pending = sum(
+                Novel.select().where((Novel.novel_name == name) & (Novel.current_state == 2)).count()
+                for name in ordered_novel_names
+            )
+        elif target_novel_name is not None:
+            total_pending = Novel.select().where(
+                (Novel.novel_name == target_novel_name) & (Novel.current_state == 2)
+            ).count()
+        else:
+            total_pending = Novel.select().where(Novel.current_state == 2).count()
+
+        if total_pending == 0:
+            log("⚠️ 没有找到待生成的章节，任务结束")
+            if auto_shutdown:
+                log("⏭️ 无待生成章节，跳过自动关机")
+            return {
+                "message": "没有找到待生成的章节",
+                "novel_name": target_novel_name or "",
+                "novel_names": ordered_novel_names,
+                "sequential_mode": is_sequential,
+                "generate_all": mode == "all",
+                "chapter_count": 0,
+                "auto_shutdown": auto_shutdown,
+                "shutdown_triggered": False,
+                "status": "warning",
+            }
+
+        planned_chapters = min(chapter_count, total_pending)
+        batch_generate_status.update({
+            "running": True,
+            "mode": mode,
+            "novel_names": list(ordered_novel_names),
+            "current_novel": stages[0]["label"] if stages else "",
+            "current_novel_index": 0,
+            "total_novels": len(stages),
+            "completed_chapters": 0,
+            "total_chapters": planned_chapters,
+            "success_count": 0,
+            "fail_count": 0,
+        })
+
+        batch_generate_task = asyncio.create_task(
+            _run_batch_generate_background(
+                stages=stages,
+                mode_label=mode_label,
+                ordered_novel_names=ordered_novel_names,
+                target_novel_name=target_novel_name,
+                chapter_count=chapter_count,
+                thread_count=thread_count,
+                auto_shutdown=auto_shutdown,
+            )
+        )
+
+    return {
+        "message": "批量生成任务已提交，正在后台执行",
+        "novel_name": target_novel_name or "",
+        "novel_names": ordered_novel_names,
+        "sequential_mode": is_sequential,
+        "generate_all": mode == "all",
+        "chapter_count": planned_chapters,
+        "thread_count": thread_count,
+        "auto_shutdown": auto_shutdown,
+        "shutdown_triggered": False,
+        "status": "success",
+    }
 
 
 # ============ Role CRUD API ============

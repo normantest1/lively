@@ -181,8 +181,33 @@
     <el-dialog
       v-model="generateDialogVisible"
       title="批量生成小说"
-      width="600px"
+      :width="generateForm.sequential_mode ? '780px' : '600px'"
+      @close="handleGenerateDialogClose"
     >
+      <el-alert
+        v-if="batchGenerateStatusInfo?.running || batchGenerateStatusInfo?.scheduler_running"
+        type="info"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 16px;"
+      >
+        <template #title>
+          <span v-if="batchGenerateStatusInfo?.running">
+            后台批量生成进行中：
+            <template v-if="batchGenerateStatusInfo.total_novels > 1">
+              第 {{ batchGenerateStatusInfo.current_novel_index || 1 }}/{{ batchGenerateStatusInfo.total_novels }} 本《{{ batchGenerateStatusInfo.current_novel }}》
+            </template>
+            <template v-else-if="batchGenerateStatusInfo.current_novel">
+              {{ batchGenerateStatusInfo.current_novel }}
+            </template>
+            （已完成 {{ batchGenerateStatusInfo.completed_chapters }}/{{ batchGenerateStatusInfo.total_chapters }} 章，成功 {{ batchGenerateStatusInfo.success_count }}，失败 {{ batchGenerateStatusInfo.fail_count }}）
+          </span>
+          <span v-else>
+            当前有定时/看门狗音频生成任务正在后台运行（{{ batchGenerateStatusInfo?.scheduler_job_id || '运行中' }}）
+          </span>
+        </template>
+      </el-alert>
+
       <el-form :model="generateForm" label-width="140px">
         <el-form-item label="按导入顺序批量生成">
           <el-switch v-model="generateForm.generate_all" @change="handleGenerateAllChange" />
@@ -190,7 +215,90 @@
             勾选后按创建时间升序生成所有 current_state=2 的小说章节，每次生成数量由"章节数"决定
           </div>
         </el-form-item>
-        <el-form-item label="选择小说" required v-if="!generateForm.generate_all">
+        <el-form-item label="按顺序生成小说">
+          <el-switch v-model="generateForm.sequential_mode" @change="handleSequentialModeChange" />
+          <div style="color: #909399; font-size: 12px; line-height: 1.5; margin-top: 4px; width: 100%;">
+            打开后可选择第 1 本小说，再打开行右侧"下一本"开关可无限追加小说；后台将先对第 1 本多线程生成，完成后再生成第 2 本、第 3 本
+          </div>
+        </el-form-item>
+        <el-form-item label="顺序生成列表" required v-if="generateForm.sequential_mode">
+          <div class="sequential-novels-container">
+            <div
+              v-for="(item, index) in generateForm.sequential_novels"
+              :key="item.key"
+              class="sequential-novel-row"
+            >
+              <el-tag size="small" type="primary" effect="plain" class="seq-index-tag">
+                第 {{ index + 1 }} 本
+              </el-tag>
+              <el-select
+                v-model="item.novel_name"
+                placeholder="请搜索并选择小说"
+                filterable
+                clearable
+                class="seq-novel-select"
+                @change="(val) => handleSequentialNovelChange(index, val)"
+              >
+                <el-option
+                  v-for="name in novelNamesList"
+                  :key="name"
+                  :label="name"
+                  :value="name"
+                  :disabled="isNovelSelectedElsewhere(name, index)"
+                />
+              </el-select>
+              <el-tag
+                v-if="item.novel_name"
+                size="small"
+                :type="item.max_chapters > 0 ? 'success' : 'warning'"
+                class="seq-count-tag"
+              >
+                {{ item.loading ? '统计中...' : `${item.max_chapters ?? 0} 章` }}
+              </el-tag>
+              <div class="seq-row-actions">
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  :disabled="index === 0"
+                  @click="moveSequentialNovel(index, -1)"
+                >
+                  上移
+                </el-button>
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  :disabled="index === generateForm.sequential_novels.length - 1"
+                  @click="moveSequentialNovel(index, 1)"
+                >
+                  下移
+                </el-button>
+                <el-button
+                  link
+                  type="danger"
+                  size="small"
+                  :disabled="generateForm.sequential_novels.length <= 1"
+                  @click="removeSequentialNovel(index)"
+                >
+                  删除
+                </el-button>
+              </div>
+              <div class="seq-next-switch">
+                <span class="seq-next-label">下一本</span>
+                <el-switch
+                  v-model="item.open_next"
+                  size="small"
+                  @change="(val) => handleSequentialRowSwitch(index, val)"
+                />
+              </div>
+            </div>
+            <div class="seq-summary-tip">
+              已配置 {{ generateForm.sequential_novels.length }} 行顺序队列，打开右侧"下一本"开关可继续追加下一行
+            </div>
+          </div>
+        </el-form-item>
+        <el-form-item label="选择小说" required v-if="!generateForm.generate_all && !generateForm.sequential_mode">
           <el-select
             v-model="generateForm.novel_name"
             placeholder="请选择小说"
@@ -225,6 +333,7 @@
             :min="1"
             :max="generateForm.max_chapter_count || 9999"
             style="width: 100%"
+            @change="handleChapterCountManualChange"
           />
           <el-button
             type="text"
@@ -234,6 +343,12 @@
           >
             最大: {{ generateForm.max_chapter_count ?? '—' }}
           </el-button>
+          <div
+            v-if="generateForm.sequential_mode"
+            style="color: #909399; font-size: 12px; line-height: 1.5; margin-top: 4px; width: 100%;"
+          >
+            顺序模式下默认自动汇总所选小说的全部待生成章节数；前一本生成完后再自动开始下一本
+          </div>
         </el-form-item>
         <el-form-item label="完成后自动关机">
           <el-switch v-model="generateForm.auto_shutdown" />
@@ -244,7 +359,14 @@
       </el-form>
       <template #footer>
         <el-button @click="generateDialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleGenerateSubmit">开始生成</el-button>
+        <el-button
+          type="primary"
+          :loading="generateSubmitting"
+          :disabled="Boolean(batchGenerateStatusInfo?.running || batchGenerateStatusInfo?.scheduler_running)"
+          @click="handleGenerateSubmit"
+        >
+          开始生成
+        </el-button>
       </template>
     </el-dialog>
 
@@ -463,7 +585,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '@/api'
 import GpuResourceEstimate from '@/components/GpuResourceEstimate.vue'
@@ -500,6 +622,18 @@ const stateDialogVisible = ref(false)
 const stateMessage = ref('')
 
 const generateDialogVisible = ref(false)
+const generateSubmitting = ref(false)
+const sequentialChapterManual = ref(false)
+const batchGenerateStatusInfo = ref(null)
+let batchStatusPollTimer = null
+let sequentialRowSeed = 1
+const createSequentialRow = () => ({
+  key: sequentialRowSeed++,
+  novel_name: '',
+  max_chapters: null,
+  loading: false,
+  open_next: false
+})
 const gpuInfo = ref(null)
 const generateForm = reactive({
   novel_name: '',
@@ -507,6 +641,8 @@ const generateForm = reactive({
   thread_count: 1,
   max_chapter_count: null,
   generate_all: false,
+  sequential_mode: false,
+  sequential_novels: [createSequentialRow()],
   auto_shutdown: false
 })
 
@@ -955,18 +1091,77 @@ const loadGpuInfo = async () => {
   }
 }
 
+const stopBatchStatusPolling = () => {
+  if (batchStatusPollTimer) {
+    clearInterval(batchStatusPollTimer)
+    batchStatusPollTimer = null
+  }
+}
+
+const refreshBatchGenerateStatus = async () => {
+  try {
+    batchGenerateStatusInfo.value = await api.getBatchGenerateStatus()
+  } catch (error) {
+    console.error('获取批量生成状态失败:', error)
+  }
+}
+
+onBeforeUnmount(() => {
+  stopBatchStatusPolling()
+})
+
 const handleBatchGenerate = () => {
   generateForm.generate_all = false
+  generateForm.sequential_mode = false
+  generateForm.sequential_novels = [createSequentialRow()]
   generateForm.novel_name = ''
   generateForm.chapter_count = 1
   generateForm.max_chapter_count = null
   generateForm.auto_shutdown = false
+  sequentialChapterManual.value = false
   generateDialogVisible.value = true
+  loadNovelNames()
   loadGpuInfo()
+  refreshBatchGenerateStatus()
+  stopBatchStatusPolling()
+  batchStatusPollTimer = setInterval(refreshBatchGenerateStatus, 2500)
+}
+
+const handleGenerateDialogClose = () => {
+  stopBatchStatusPolling()
+}
+
+const syncSequentialRowSwitches = () => {
+  const list = generateForm.sequential_novels
+  list.forEach((row, idx) => {
+    row.open_next = idx < list.length - 1
+  })
+}
+
+const syncSequentialChapterStats = () => {
+  if (!generateForm.sequential_mode) return
+  const list = generateForm.sequential_novels
+  const selectedRows = list.filter(row => Boolean(row.novel_name))
+  const totalPending = selectedRows.reduce((sum, row) => sum + (Number(row.max_chapters) || 0), 0)
+  generateForm.max_chapter_count = selectedRows.length > 0 ? totalPending : null
+
+  if (!sequentialChapterManual.value) {
+    generateForm.chapter_count = totalPending > 0 ? totalPending : 1
+  } else if (totalPending > 0 && generateForm.chapter_count > totalPending) {
+    generateForm.chapter_count = totalPending
+  }
+}
+
+const isNovelSelectedElsewhere = (name, currentIndex) => {
+  return generateForm.sequential_novels.some(
+    (row, idx) => idx !== currentIndex && row.novel_name === name
+  )
 }
 
 const handleGenerateAllChange = async (generateAll) => {
   if (generateAll) {
+    generateForm.sequential_mode = false
+    sequentialChapterManual.value = false
     try {
       const maxCount = await api.getMaxChapterCount()
       generateForm.max_chapter_count = maxCount
@@ -975,9 +1170,88 @@ const handleGenerateAllChange = async (generateAll) => {
       console.error('获取全部待生成章节数失败:', error)
       generateForm.max_chapter_count = null
     }
-  } else {
+  } else if (!generateForm.sequential_mode) {
     await handleNovelNameChange(generateForm.novel_name)
   }
+}
+
+const handleSequentialModeChange = async (sequential) => {
+  if (sequential) {
+    generateForm.generate_all = false
+    sequentialChapterManual.value = false
+    if (!generateForm.sequential_novels || generateForm.sequential_novels.length === 0) {
+      generateForm.sequential_novels = [createSequentialRow()]
+    }
+    syncSequentialRowSwitches()
+    syncSequentialChapterStats()
+  } else if (!generateForm.generate_all) {
+    await handleNovelNameChange(generateForm.novel_name)
+  }
+}
+
+const handleSequentialRowSwitch = (index, opened) => {
+  const list = generateForm.sequential_novels
+  if (opened) {
+    if (index === list.length - 1) {
+      list.push(createSequentialRow())
+    }
+    syncSequentialRowSwitches()
+  } else {
+    if (index < list.length - 1) {
+      list.splice(index + 1)
+    }
+    syncSequentialRowSwitches()
+    syncSequentialChapterStats()
+  }
+}
+
+const handleSequentialNovelChange = async (index, novelName) => {
+  const item = generateForm.sequential_novels[index]
+  if (!item) return
+
+  const targetName = (novelName || '').trim()
+  if (!targetName) {
+    item.novel_name = ''
+    item.max_chapters = null
+    item.loading = false
+    syncSequentialChapterStats()
+    return
+  }
+
+  item.novel_name = targetName
+  item.loading = true
+  try {
+    const maxCount = await api.getMaxChapterCount(targetName)
+    if (item.novel_name !== targetName) return
+    item.max_chapters = Number(maxCount) || 0
+  } catch (error) {
+    console.error('获取小说待生成章节数失败:', error)
+    if (item.novel_name === targetName) {
+      item.max_chapters = null
+    }
+  } finally {
+    if (item.novel_name === targetName) {
+      item.loading = false
+      syncSequentialChapterStats()
+    }
+  }
+}
+
+const moveSequentialNovel = (index, direction) => {
+  const list = generateForm.sequential_novels
+  const targetIndex = index + direction
+  if (targetIndex < 0 || targetIndex >= list.length) return
+  const [moved] = list.splice(index, 1)
+  list.splice(targetIndex, 0, moved)
+  syncSequentialRowSwitches()
+}
+
+const removeSequentialNovel = (index) => {
+  const list = generateForm.sequential_novels
+  if (list.length <= 1) return
+  list.splice(index, 1)
+  syncSequentialRowSwitches()
+  syncSequentialChapterStats()
 }
 
 const handleNovelNameChange = async (novelName) => {
@@ -997,9 +1271,18 @@ const handleNovelNameChange = async (novelName) => {
   }
 }
 
+const handleChapterCountManualChange = () => {
+  if (generateForm.sequential_mode) {
+    sequentialChapterManual.value = true
+  }
+}
+
 const handleSetMaxChapter = () => {
   if (generateForm.max_chapter_count) {
     generateForm.chapter_count = generateForm.max_chapter_count
+    if (generateForm.sequential_mode) {
+      sequentialChapterManual.value = false
+    }
   }
 }
 
@@ -1019,8 +1302,27 @@ const handleShowChapterStats = async () => {
 }
 
 const handleGenerateSubmit = async () => {
-  if (!generateForm.generate_all && !generateForm.novel_name) {
-    ElMessage.warning('请选择小说或开启按导入顺序批量生成')
+  let orderedNovels = null
+
+  if (generateForm.sequential_mode) {
+    const emptyIdx = generateForm.sequential_novels.findIndex(
+      row => !(row.novel_name || '').trim()
+    )
+    if (emptyIdx !== -1) {
+      ElMessage.warning(`第 ${emptyIdx + 1} 本未选择小说，请搜索选择小说或删除该行`)
+      return
+    }
+    orderedNovels = generateForm.sequential_novels.map(row => row.novel_name.trim())
+    if (orderedNovels.length === 0) {
+      ElMessage.warning('请至少选择一本要按顺序生成的小说')
+      return
+    }
+    if (generateForm.sequential_novels.some(row => row.loading)) {
+      ElMessage.warning('正在统计所选小说的待生成章节数，请稍候')
+      return
+    }
+  } else if (!generateForm.generate_all && !generateForm.novel_name) {
+    ElMessage.warning('请选择小说或开启按导入顺序批量生成 / 按顺序生成小说')
     return
   }
 
@@ -1040,22 +1342,32 @@ const handleGenerateSubmit = async () => {
   }
 
   try {
-    generateDialogVisible.value = false
-
+    generateSubmitting.value = true
     const res = await api.batchGenerateNovel(
-      generateForm.generate_all ? '' : generateForm.novel_name,
+      generateForm.generate_all || generateForm.sequential_mode ? '' : generateForm.novel_name,
       generateForm.chapter_count,
       generateForm.thread_count,
       generateForm.generate_all,
-      generateForm.auto_shutdown
+      generateForm.auto_shutdown,
+      orderedNovels
     )
 
-    ElMessage.success('批量生成任务已提交')
-    if (res?.shutdown_triggered || generateForm.auto_shutdown) {
+    if (res?.status === 'warning') {
+      ElMessage.warning(res.message || '没有找到待生成的章节')
+      await refreshBatchGenerateStatus()
+      return
+    }
+
+    generateDialogVisible.value = false
+    stopBatchStatusPolling()
+    ElMessage.success(res?.message || '批量生成任务已提交')
+    if (res?.shutdown_triggered) {
       window.dispatchEvent(new CustomEvent('check-shutdown-status'))
     }
   } catch (error) {
     console.error('批量生成失败:', error)
+  } finally {
+    generateSubmitting.value = false
   }
 }
 
@@ -1161,5 +1473,63 @@ const handleConfirmDelete = async () => {
 .pagination-info {
   font-size: 14px;
   color: #606266;
+}
+
+.sequential-novels-container {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sequential-novel-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background-color: #f8fafc;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+}
+
+.seq-index-tag {
+  flex-shrink: 0;
+}
+
+.seq-novel-select {
+  flex: 1;
+  min-width: 180px;
+}
+
+.seq-count-tag {
+  flex-shrink: 0;
+}
+
+.seq-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.seq-next-switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding-left: 8px;
+  border-left: 1px solid #dcdfe6;
+}
+
+.seq-next-label {
+  font-size: 12px;
+  color: #606266;
+  white-space: nowrap;
+}
+
+.seq-summary-tip {
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.4;
 }
 </style>
