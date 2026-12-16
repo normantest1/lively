@@ -12,6 +12,9 @@ const apiClient = axios.create({
 apiClient.interceptors.response.use(
   response => response,
   error => {
+    if (axios.isCancel(error) || error.code === 'ERR_CANCELED') {
+      return Promise.reject(error)
+    }
     if (!error.config?.silent) {
       const message = error.response?.data?.detail || error.message || '请求失败'
       ElMessage.error(message)
@@ -54,15 +57,59 @@ export default {
       }
     }).then(res => res.data)
   },
+  getNovelSplitPresets() {
+    return apiClient.get('/novels/split-presets').then(res => res.data)
+  },
+  previewNovelSplit({ file, novelName = '', regexPattern = '', mergeShortChapters = true, previewChapterIndex = 0 }) {
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('novel_name', novelName || '')
+    formData.append('regex_pattern', regexPattern || '')
+    formData.append('merge_short_chapters', String(Boolean(mergeShortChapters)))
+    formData.append('preview_chapter_index', String(Number(previewChapterIndex) || 0))
+    return apiClient.post('/novels/preview-split', formData, {
+      headers: {
+        'Content-Type': 'multipart/form-data'
+      },
+      silent: true
+    }).then(res => res.data)
+  },
+  customImportNovel({ file, novelName = '', regexPattern = '', mergeShortChapters = true, overwrite = false }) {
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('novel_name', novelName || '')
+    formData.append('regex_pattern', regexPattern || '')
+    formData.append('merge_short_chapters', String(Boolean(mergeShortChapters)))
+    formData.append('overwrite', String(Boolean(overwrite)))
+    return apiClient.post('/novels/custom-import', formData, {
+      headers: {
+        'Content-Type': 'multipart/form-data'
+      },
+      silent: true
+    }).then(res => res.data)
+  },
+  getOverlimitNovels(params, config = {}) {
+    return apiClient.get('/novels/overlimit', { params, ...config }).then(res => res.data)
+  },
+  getNovelParagraphs(id) {
+    return apiClient.get(`/novels/${id}/paragraphs`).then(res => res.data)
+  },
+  splitOverlimitNovel(id, payload) {
+    return apiClient.post(`/novels/${id}/split-overlimit`, payload).then(res => res.data)
+  },
+  batchAutoSplitOverlimit(payload) {
+    return apiClient.post('/novels/overlimit/batch-auto-split', payload).then(res => res.data)
+  },
   getNovelNamesList() {
     return apiClient.get('/novel/names').then(res => res.data)
   },
-  batchAnalyzeNovel(novelName, threadCount, chapterCount, parseAll = false, autoShutdown = false) {
+  batchAnalyzeNovel(novelName, threadCount, chapterCount, parseAll = false, autoShutdown = false, autoSwitchOn429 = false) {
     const params = {
       thread_count: threadCount,
       chapter_count: chapterCount,
       parse_all: parseAll,
-      auto_shutdown: Boolean(autoShutdown)
+      auto_shutdown: Boolean(autoShutdown),
+      auto_switch_on_429: Boolean(autoSwitchOn429)
     }
     if (!parseAll && novelName) {
       params.novel_name = novelName

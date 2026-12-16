@@ -64,6 +64,72 @@
           </div>
         </el-form-item>
 
+        <el-form-item label="AI拒绝回答重试模型" prop="content_filter_retry_models">
+          <el-input
+            v-model="formData.content_filter_retry_models"
+            placeholder="多个备用模型用逗号隔开，按输入顺序依次重试（如：deepseek-v4.1-flash, qwen3.8-flash, glm-5.3）"
+            clearable
+          />
+          <div style="width: 100%; margin-top: 6px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
+            <el-button
+              v-if="defaultRetryModelsText"
+              link
+              type="primary"
+              size="small"
+              @click="handleFillDefaultRetryModels('content_filter_retry_models')"
+            >
+              一键填入推荐备用顺序
+            </el-button>
+            <template v-if="parsedRetryModels.length > 0">
+              <span style="font-size: 12px; color: #606266;">实际重试顺序：</span>
+              <el-tag
+                v-for="(m, idx) in parsedRetryModels"
+                :key="m"
+                size="small"
+                type="info"
+              >
+                {{ idx + 1 }}. {{ m }}
+              </el-tag>
+            </template>
+          </div>
+          <div style="color: #909399; font-size: 12px; margin-top: 4px; line-height: 1.5;">
+            当主模型触发内容安全拒绝回答时，系统会严格按输入顺序切换以上备用模型重试（支持英文 <code>,</code> 或中文 <code>，</code> 分隔，任意接口均生效）。留空时，开启 OpenCode Go 套餐将使用系统内置默认备用列表。
+          </div>
+        </el-form-item>
+
+        <el-form-item label="429用量超限切换模型" prop="rate_limit_retry_models">
+          <el-input
+            v-model="formData.rate_limit_retry_models"
+            placeholder="多个备用模型用逗号隔开，触发 429 超限后永久切换给后续及重试请求使用（如：deepseek-v4.1-flash, qwen3.8-flash）"
+            clearable
+          />
+          <div style="width: 100%; margin-top: 6px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
+            <el-button
+              v-if="defaultRetryModelsText"
+              link
+              type="primary"
+              size="small"
+              @click="handleFillDefaultRetryModels('rate_limit_retry_models')"
+            >
+              一键填入推荐常用模型
+            </el-button>
+            <template v-if="parsedRateLimitModels.length > 0">
+              <span style="font-size: 12px; color: #606266;">429 切换顺序：</span>
+              <el-tag
+                v-for="(m, idx) in parsedRateLimitModels"
+                :key="m"
+                size="small"
+                type="warning"
+              >
+                {{ idx + 1 }}. {{ m }}
+              </el-tag>
+            </template>
+          </div>
+          <div style="color: #909399; font-size: 12px; margin-top: 4px; line-height: 1.5;">
+            在批量解析开启「429用量超限自动切换模型」时生效。与上方拒绝回答独立：遇到 429 超限后，后续所有章节与重试请求均按此处顺序切换到下一个模型，直到全部试完（留空则不做切换）。
+          </div>
+        </el-form-item>
+
         <el-form-item label="最大 Token" prop="max_token">
           <el-input-number
             v-model="formData.max_token"
@@ -230,6 +296,7 @@ const loading = ref(false)
 const saving = ref(false)
 const formRef = ref(null)
 const opencodeGoBaseUrl = ref('https://opencode.ai/inference/go/openai/v1')
+const defaultRetryModelsText = ref('')
 
 const ttsStatus = ref('stopped')
 const ttsLoading = ref(false)
@@ -242,6 +309,8 @@ const formData = reactive({
   api_key: '',
   base_url: 'https://api.openai.com/v1',
   model_name: 'gpt-3.5-turbo',
+  content_filter_retry_models: '',
+  rate_limit_retry_models: '',
   max_token: 2000,
   preload_role_count: 5,
   bind_audio_presence_rate: 0.4,
@@ -281,6 +350,29 @@ const formRules = computed(() => ({
   ]
 }))
 
+const parseModelList = (rawText) => {
+  const raw = String(rawText || '').replace(/，/g, ',')
+  const seen = new Set()
+  const list = []
+  raw.split(',').forEach(part => {
+    const clean = part.trim()
+    if (clean && !seen.has(clean)) {
+      seen.add(clean)
+      list.push(clean)
+    }
+  })
+  return list
+}
+
+const parsedRetryModels = computed(() => parseModelList(formData.content_filter_retry_models))
+const parsedRateLimitModels = computed(() => parseModelList(formData.rate_limit_retry_models))
+
+const handleFillDefaultRetryModels = (field = 'content_filter_retry_models') => {
+  if (defaultRetryModelsText.value) {
+    formData[field] = defaultRetryModelsText.value
+  }
+}
+
 const handleOpenCodeGoChange = () => {
   if (formRef.value) {
     formRef.value.clearValidate('base_url')
@@ -294,6 +386,9 @@ const loadSettings = async () => {
     if (data.opencode_go_base_url) {
       opencodeGoBaseUrl.value = data.opencode_go_base_url
     }
+    if (data.default_content_filter_retry_models) {
+      defaultRetryModelsText.value = data.default_content_filter_retry_models
+    }
     Object.assign(formData, {
       database_name: data.database_name || 'novels.db',
       max_section_length: data.max_section_length || 3000,
@@ -301,6 +396,8 @@ const loadSettings = async () => {
       api_key: data.api_key || '',
       base_url: data.base_url || 'https://api.openai.com/v1',
       model_name: data.model_name || 'gpt-3.5-turbo',
+      content_filter_retry_models: data.content_filter_retry_models || '',
+      rate_limit_retry_models: data.rate_limit_retry_models || '',
       max_token: data.max_token || 2000,
       preload_role_count: data.preload_role_count || 5,
       bind_audio_presence_rate: data.bind_audio_presence_rate || 0.4,

@@ -24,6 +24,12 @@ const routes = [
     meta: { title: '小说管理' }
   },
   {
+    path: '/overlimit-novels',
+    name: 'OverlimitNovelManage',
+    component: () => import('@/views/OverlimitNovelManage.vue'),
+    meta: { title: '小说超限管理' }
+  },
+  {
     path: '/novel-names',
     name: 'NovelNameManage',
     component: NovelNameManage,

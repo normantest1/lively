@@ -6,7 +6,7 @@ from pathlib import Path
 from starlette.middleware.cors import CORSMiddleware
 from bean.beans import RoleAudio, Role, Novel, get_db, NovelName
 from logger import init_logger, log, log_error, close_logger
-from fastapi import Body, FastAPI, HTTPException, status, Query, UploadFile, WebSocket
+from fastapi import Body, FastAPI, Form, HTTPException, status, Query, UploadFile, WebSocket
 from pydantic import BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 from fastapi.staticfiles import StaticFiles
@@ -28,7 +28,22 @@ from generate_audio import (
     estimate_gpu_resources,
 )
 from parse_text import async_parse_text, parse_novel_data_bind_role_audio
-from utils.common import split_novel_text_by_content_list
+from utils.common import (
+    BUILTIN_CHAPTER_TEMPLATES,
+    build_novel_sections,
+    compute_novel_split_plan,
+    decode_novel_bytes,
+    execute_batch_auto_split,
+    execute_novel_split_with_id_shift,
+    parse_section_lines_from_json,
+    plan_batch_auto_split,
+    purge_novel_records,
+    save_novel_sections_to_db,
+    scan_overlimit_novels,
+    split_chapters_by_regex,
+    split_novel_text_by_content_list,
+    sum_text_len,
+)
 from scheduler_tasks import (
     add_parse_job,
     add_generate_job,
@@ -526,10 +541,217 @@ def get_novels(
     return list(query)
 
 
+@app.get("/api/novels/split-presets")
+def get_novel_split_presets():
+    """获取内置常用章节切分正则模板。"""
+    return {"presets": BUILTIN_CHAPTER_TEMPLATES}
+
+
+class SplitOverlimitRequest(BaseModel):
+    mode: str = PydanticField(default="by_limit", description="by_limit、by_count 或 auto_rule")
+    max_paragraphs: int = PydanticField(default=60, ge=1, le=5000)
+    max_chars: int = PydanticField(default=2500, ge=0, le=500000)
+    split_count: int = PydanticField(default=2, ge=2, le=50)
+    dry_run: bool = False
+
+
+class BatchAutoSplitRequest(BaseModel):
+    novel_ids: Optional[List[int]] = None
+    paragraph_limit: Optional[int] = PydanticField(default=None, ge=0)
+    char_limit: Optional[int] = PydanticField(default=None, ge=0)
+    novel_name: Optional[str] = None
+    current_state: Optional[int] = PydanticField(default=1, ge=1, le=3)
+    all_states: bool = False
+    dry_run: bool = False
+
+
+def _resolve_overlimit_query_thresholds(
+    paragraph_limit: Optional[int],
+    char_limit: Optional[int],
+    all_states: bool,
+    current_state: Optional[int],
+) -> tuple:
+    settings = get_settings()
+    resolved_p_limit = int(settings.get("overlimit_paragraph_limit", 100)) if paragraph_limit is None else paragraph_limit
+    resolved_c_limit = int(settings.get("overlimit_char_limit", 5000)) if char_limit is None else char_limit
+    resolved_state = None if all_states else current_state
+    return resolved_p_limit, resolved_c_limit, resolved_state
+
+
+@app.get("/api/novels/overlimit")
+def get_overlimit_novels(
+    paragraph_limit: Optional[int] = Query(default=None, ge=0, description="段落语句数量上限，为空则读取系统配置"),
+    char_limit: Optional[int] = Query(default=None, ge=0, description="文本字数上限（0表示不限制字数），为空则读取系统配置"),
+    novel_name: Optional[str] = Query(default=None, description="按小说名筛选"),
+    current_state: Optional[int] = Query(default=1, ge=1, le=3, description="按状态筛选（默认1待解析）"),
+    all_states: bool = Query(default=False, description="是否忽略状态筛选检查全部章节"),
+    after_id: int = Query(default=0, ge=0, description="游标起始 ID（仅扫描大于此 ID 的记录）"),
+    batch_size: Optional[int] = Query(default=None, ge=1, le=2000, description="分批扫描每次检查条数（不传则一次扫完）"),
+    include_total: bool = Query(default=True, description="是否统计总待扫条数"),
+):
+    """扫描段落语句数量或文本字数超出限制的小说及章节（支持按主键游标分批实时推进）。"""
+    resolved_p_limit, resolved_c_limit, resolved_state = _resolve_overlimit_query_thresholds(
+        paragraph_limit, char_limit, all_states, current_state
+    )
+    return scan_overlimit_novels(
+        paragraph_limit=resolved_p_limit,
+        char_limit=resolved_c_limit,
+        novel_name=(novel_name or "").strip() or None,
+        current_state=resolved_state,
+        after_id=after_id,
+        batch_size=batch_size,
+        include_total=include_total,
+    )
+
+
+@app.post("/api/novels/overlimit/batch-auto-split")
+def batch_auto_split_overlimit(request: BatchAutoSplitRequest):
+    """一键批量按规则（200-330拆2条，>330按165均衡）预览或执行超限章节拆分并顺延 ID。"""
+    resolved_p_limit, resolved_c_limit, resolved_state = _resolve_overlimit_query_thresholds(
+        request.paragraph_limit, request.char_limit, request.all_states, request.current_state
+    )
+    novel_filter = (request.novel_name or "").strip() or None
+
+    try:
+        if request.dry_run:
+            plan = plan_batch_auto_split(
+                novel_ids=request.novel_ids,
+                paragraph_limit=resolved_p_limit,
+                char_limit=resolved_c_limit,
+                novel_name=novel_filter,
+                current_state=resolved_state,
+            )
+        else:
+            if batch_generate_status.get("running"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="当前正在执行后台批量生成任务，为避免章节 ID 顺延冲突，请等待任务完成后再批量拆分",
+                )
+            plan = execute_batch_auto_split(
+                novel_ids=request.novel_ids,
+                paragraph_limit=resolved_p_limit,
+                char_limit=resolved_c_limit,
+                novel_name=novel_filter,
+                current_state=resolved_state,
+            )
+            log(
+                f"⚡ 一键分割完成：处理 {plan['eligible_count']} 个超限章节，共拆分为 {plan['total_new_parts']} 条记录"
+                f"（累计顺延 +{plan['total_shift_delta']}，跳过 {plan['skipped_count']} 章）"
+            )
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+    except HTTPException:
+        raise
+    except Exception as err:
+        log_error(f"一键批量分割失败: {str(err)}")
+        traceback.print_exc()
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"一键分割失败: {str(err)}")
+
+    public_eligible = [
+        {
+            "original_id": item["original_id"],
+            "novel_name": item["novel_name"],
+            "original_chapter_names": item["original_chapter_names"],
+            "original_paragraph_count": item["original_paragraph_count"],
+            "original_char_count": item["original_char_count"],
+            "chunk_sizes": item["chunk_sizes"],
+            "final_target_ids": item["final_target_ids"],
+            "shift_delta": item["shift_delta"],
+            "parts_preview": item["parts_preview"],
+        }
+        for item in plan["eligible_items"]
+    ]
+    return {
+        "eligible_count": plan["eligible_count"],
+        "skipped_count": plan["skipped_count"],
+        "total_new_parts": plan["total_new_parts"],
+        "total_shift_delta": plan["total_shift_delta"],
+        "state3_after_count": plan["state3_after_count"],
+        "eligible_items": public_eligible,
+        "skipped_items": plan["skipped_items"],
+    }
+
+
 @app.get("/api/novels/{novel_id}", response_model=NovelResponse)
 def get_novel(novel_id: int):
     """获取单个小说"""
     return get_novel_or_404(novel_id)
+
+
+@app.get("/api/novels/{novel_id}/paragraphs")
+def get_novel_paragraphs(novel_id: int):
+    """获取单个章节的段落语句明细，用于排查超限原因。"""
+    novel = get_novel_or_404(novel_id)
+    lines, json_valid = parse_section_lines_from_json(novel.section_data_json)
+    return {
+        "id": novel.id,
+        "novel_name": novel.novel_name,
+        "chapter_names": novel.chapter_names,
+        "current_state": novel.current_state,
+        "json_valid": json_valid,
+        "paragraph_count": len(lines),
+        "char_count": sum_text_len(lines),
+        "paragraphs": [
+            {"index": idx, "text": text, "char_count": len(text)}
+            for idx, text in enumerate(lines)
+        ],
+    }
+
+
+@app.post("/api/novels/{novel_id}/split-overlimit")
+def split_overlimit_novel(novel_id: int, request: SplitOverlimitRequest):
+    """预览或执行超限章节拆分：插入到原 ID 位置，后续全部章节 ID 顺延后移。"""
+    novel = get_novel_or_404(novel_id)
+
+    try:
+        if request.dry_run:
+            plan = compute_novel_split_plan(
+                novel,
+                mode=request.mode,
+                max_paragraphs=request.max_paragraphs,
+                max_chars=request.max_chars,
+                split_count=request.split_count,
+            )
+        else:
+            if batch_generate_status.get("running"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="当前正在执行后台批量生成任务，为避免章节 ID 顺延冲突，请等待任务完成后再拆分",
+                )
+            plan = execute_novel_split_with_id_shift(
+                novel_id=novel_id,
+                mode=request.mode,
+                max_paragraphs=request.max_paragraphs,
+                max_chars=request.max_chars,
+                split_count=request.split_count,
+            )
+            log(
+                f"✂️ 已拆分超限章节 ID={novel_id}《{plan['novel_name']}》为 {len(plan['parts'])} 条"
+                f" (新ID={plan['inserted_ids']}, 后续 {plan['shifted_count']} 条记录ID顺延 +{plan['shift_delta']})"
+            )
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+    except LookupError as err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err))
+    except HTTPException:
+        raise
+    except Exception as err:
+        log_error(f"拆分超限章节失败 (novel_id={novel_id}): {str(err)}")
+        traceback.print_exc()
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"拆分章节失败: {str(err)}")
+
+    sanitized_parts = [
+        {
+            "target_id": p["target_id"],
+            "chapter_names": p["chapter_names"],
+            "paragraph_count": p["paragraph_count"],
+            "char_count": p["char_count"],
+            "first_line": p["first_line"],
+            "last_line": p["last_line"],
+        }
+        for p in plan["parts"]
+    ]
+    return {**plan, "parts": sanitized_parts}
 
 
 @app.put("/api/novels/{novel_id}", response_model=NovelResponse)
@@ -566,20 +788,9 @@ def delete_novel_by_name(novel_name: str):
         # 开始事务
         db.begin()
 
-        # 删除该小说名的所有角色数据
-        roles_deleted = Role.delete().where(Role.novel_name == novel_name).execute()
-        print(f"删除了 {roles_deleted} 条角色数据")
-        log(f"删除了 {roles_deleted} 条角色数据")
-
-        # 删除该小说名的所有小说章节数据
-        novels_deleted = Novel.delete().where(Novel.novel_name == novel_name).execute()
-        print(f"删除了 {novels_deleted} 条小说章节数据")
-        log(f"删除了 {novels_deleted} 条小说章节数据")
-
-        # 删除该小说名记录
-        novel_names_deleted = NovelName.delete().where(NovelName.novel_name == novel_name).execute()
-        print(f"删除了 {novel_names_deleted} 条小说名记录")
-        log(f"删除了 {novel_names_deleted} 条小说名记录")
+        deleted_data = purge_novel_records(novel_name)
+        print(f"删除了 {deleted_data['roles']} 条角色数据、{deleted_data['novels']} 条章节数据、{deleted_data['novel_names']} 条小说名记录")
+        log(f"删除了 {deleted_data['roles']} 条角色数据、{deleted_data['novels']} 条章节数据、{deleted_data['novel_names']} 条小说名记录")
 
         # 提交事务
         db.commit()
@@ -588,11 +799,7 @@ def delete_novel_by_name(novel_name: str):
         log(f"成功删除小说 {novel_name} 的所有相关数据")
         return {
             "message": "删除成功",
-            "deleted_data": {
-                "roles": roles_deleted,
-                "novels": novels_deleted,
-                "novel_names": novel_names_deleted
-            }
+            "deleted_data": deleted_data,
         }
     except Exception as e:
         # 回滚事务
@@ -1815,6 +2022,203 @@ def get_unbound_role_audios(novel_name: str = Query(..., description="小说名�
     return result
 
 
+def _prepare_novel_split_from_upload(
+    file: UploadFile,
+    novel_name: Optional[str],
+    regex_pattern: Optional[str],
+    merge_short_chapters: bool,
+) -> dict:
+    """读取上传的小说文本并按指定正则与合并策略完成切分。"""
+    filename = file.filename or "untitled.txt"
+    content = file.file.read()
+    text_content, encoding = decode_novel_bytes(content)
+    resolved_name = (novel_name or "").strip() or Path(filename).stem
+    exists_in_db = NovelName.get_or_none(NovelName.novel_name == resolved_name) is not None
+    lines = text_content.splitlines()
+
+    split_res = split_chapters_by_regex(lines, regex_pattern)
+    chapters = split_res["chapters"]
+    sections = build_novel_sections(chapters, merge_short_chapters=merge_short_chapters)
+    return {
+        "filename": filename,
+        "novel_name": resolved_name,
+        "encoding": encoding,
+        "exists_in_db": exists_in_db,
+        "content_length": len(text_content),
+        "chapters": chapters,
+        "ignored_prefix_lines": split_res["ignored_prefix_lines"],
+        "sections": sections,
+    }
+
+
+@app.post("/api/novels/preview-split")
+def preview_novel_split(
+    file: UploadFile,
+    novel_name: str = Form(default=""),
+    regex_pattern: str = Form(default=""),
+    merge_short_chapters: bool = Form(default=True),
+    preview_chapter_index: int = Form(default=0),
+):
+    """按自定义正则切分小说并返回章节列表与单章正文预览（不写入数据库）。"""
+    filename = file.filename or "untitled.txt"
+    try:
+        prepared = _prepare_novel_split_from_upload(
+            file=file,
+            novel_name=novel_name,
+            regex_pattern=regex_pattern,
+            merge_short_chapters=merge_short_chapters,
+        )
+    except ValueError as regex_err:
+        resolved_name = (novel_name or "").strip() or Path(filename).stem
+        exists_in_db = NovelName.get_or_none(NovelName.novel_name == resolved_name) is not None
+        return {
+            "filename": filename,
+            "novel_name": resolved_name,
+            "encoding": "",
+            "exists_in_db": exists_in_db,
+            "regex_valid": False,
+            "regex_error": str(regex_err),
+            "total_chapters": 0,
+            "section_count": 0,
+            "total_chars": 0,
+            "ignored_prefix_count": 0,
+            "ignored_prefix_sample": "",
+            "chapters": [],
+            "sections_preview": [],
+            "selected_chapter": None,
+        }
+
+    chapters = prepared["chapters"]
+    sections = prepared["sections"]
+    ignored_prefix_lines = prepared["ignored_prefix_lines"]
+
+    chapters_preview = [
+        {
+            "index": idx,
+            "title": ch[0],
+            "char_count": sum_text_len(ch),
+            "line_count": max(0, len(ch) - 1),
+            "snippet": "".join(ch[1:4])[:120],
+        }
+        for idx, ch in enumerate(chapters)
+    ]
+
+    sections_preview = [
+        {
+            "index": idx,
+            "chapter_names": sec["chapter_names"],
+            "chapter_count": sec["chapter_count"],
+            "char_count": sec["char_count"],
+        }
+        for idx, sec in enumerate(sections)
+    ]
+
+    selected_chapter = None
+    if chapters:
+        safe_idx = max(0, min(preview_chapter_index, len(chapters) - 1))
+        chosen = chapters[safe_idx]
+        selected_chapter = {
+            "index": safe_idx,
+            "title": chosen[0],
+            "char_count": sum_text_len(chosen),
+            "paragraphs": chosen[1:],
+        }
+
+    return {
+        "filename": prepared["filename"],
+        "novel_name": prepared["novel_name"],
+        "encoding": prepared["encoding"],
+        "exists_in_db": prepared["exists_in_db"],
+        "regex_valid": True,
+        "regex_error": "",
+        "total_chapters": len(chapters),
+        "section_count": len(sections),
+        "total_chars": prepared["content_length"],
+        "ignored_prefix_count": len(ignored_prefix_lines),
+        "ignored_prefix_sample": "".join(ignored_prefix_lines[:3])[:120],
+        "chapters": chapters_preview,
+        "sections_preview": sections_preview,
+        "selected_chapter": selected_chapter,
+    }
+
+
+@app.post("/api/novels/custom-import")
+def custom_import_novel(
+    file: UploadFile,
+    novel_name: str = Form(default=""),
+    regex_pattern: str = Form(default=""),
+    merge_short_chapters: bool = Form(default=True),
+    overwrite: bool = Form(default=False),
+):
+    """按单本书的自定义正则与合并策略导入数据库，支持同名跳过或覆盖重导。"""
+    filename = file.filename or "untitled.txt"
+    try:
+        prepared = _prepare_novel_split_from_upload(
+            file=file,
+            novel_name=novel_name,
+            regex_pattern=regex_pattern,
+            merge_short_chapters=merge_short_chapters,
+        )
+    except ValueError as regex_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(regex_err),
+        )
+
+    resolved_name = prepared["novel_name"]
+    if not resolved_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="小说名不能为空",
+        )
+
+    if prepared["exists_in_db"] and not overwrite:
+        return {
+            "status": "existed",
+            "filename": filename,
+            "novel_name": resolved_name,
+            "chapter_count": len(prepared["chapters"]),
+            "section_count": len(prepared["sections"]),
+            "overwritten": False,
+            "message": f"小说《{resolved_name}》已存在于数据库，已跳过",
+        }
+
+    sections = prepared["sections"]
+    if not sections:
+        return {
+            "status": "empty",
+            "filename": filename,
+            "novel_name": resolved_name,
+            "chapter_count": 0,
+            "section_count": 0,
+            "overwritten": False,
+            "message": f"《{resolved_name}》未匹配到任何章节标题，已跳过导入（未修改现有数据）",
+        }
+
+    try:
+        save_res = save_novel_sections_to_db(resolved_name, sections, overwrite=bool(prepared["exists_in_db"] and overwrite))
+        action_text = "覆盖重导" if (prepared["exists_in_db"] and overwrite) else "导入"
+        msg = f"成功{action_text}《{resolved_name}》：切出 {len(prepared['chapters'])} 章，写入 {save_res['section_count']} 条记录"
+        print(msg)
+        log(msg)
+        return {
+            "status": "success",
+            "filename": filename,
+            "novel_name": resolved_name,
+            "chapter_count": len(prepared["chapters"]),
+            "section_count": save_res["section_count"],
+            "overwritten": bool(prepared["exists_in_db"] and overwrite),
+            "message": msg,
+        }
+    except Exception as e:
+        log_error(f"自定义导入小说《{resolved_name}》失败: {str(e)}")
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"导入失败: {str(e)}",
+        )
+
+
 @app.post("/api/novels/upload-batch")
 def upload_novels_batch(files: List[UploadFile]):
     """批量上传小说文本文件
@@ -1827,27 +2231,12 @@ def upload_novels_batch(files: List[UploadFile]):
     existed_novels = []
 
     for file in files:
+        filename = file.filename
         try:
-            # 获取文件名
-            filename = file.filename
-
-            # 读取文件内容
             content = file.file.read()
-
-            # 解码为文本（尝试UTF-8，如果失败则尝试GBK）
-            try:
-                text_content = content.decode('utf-8')
-            except UnicodeDecodeError:
-                try:
-                    text_content = content.decode('gbk')
-                except UnicodeDecodeError:
-                    text_content = content.decode('utf-8', errors='ignore')
-
-            # 按行分割
-            content_list = text_content.split('\n')
-
-            # 提取小说名（去掉.txt扩展名）
-            novel_name = filename.replace(".txt", "")
+            text_content, _ = decode_novel_bytes(content)
+            content_list = text_content.splitlines()
+            novel_name = Path(filename).stem
 
             # 检查小说名是否已存在于数据库
             existing_novel = NovelName.get_or_none(NovelName.novel_name == novel_name)
@@ -1874,7 +2263,15 @@ def upload_novels_batch(files: List[UploadFile]):
             log("-" * 50)
 
             # 调用split_novel_text_by_content_list函数处理上传的文件
-            split_novel_text_by_content_list(content_list, novel_name)
+            ok = split_novel_text_by_content_list(content_list, novel_name)
+            if not ok:
+                results.append({
+                    "filename": filename,
+                    "novel_name": novel_name,
+                    "status": "error",
+                    "error": "未匹配到任何章节标题"
+                })
+                continue
 
             results.append({
                 "filename": filename,
@@ -2009,6 +2406,7 @@ async def batch_analyze_novel(
     chapter_count: int = Query(..., ge=1, description="章节数"),
     parse_all: bool = Query(default=False, description="是否按导入顺序全部解析"),
     auto_shutdown: bool = Query(default=False, description="任务完成后是否自动关机"),
+    auto_switch_on_429: bool = Query(default=False, description="遇到 429 用量超限时是否自动切换后续及重试请求到下一个模型"),
 ):
     """批量解析小说
 
@@ -2039,8 +2437,16 @@ async def batch_analyze_novel(
     log(f"章节数: {chapter_count}")
     print(f"完成后自动关机: {auto_shutdown}")
     log(f"完成后自动关机: {auto_shutdown}")
+    print(f"429用量超限自动切换模型: {auto_switch_on_429}")
+    log(f"429用量超限自动切换模型: {auto_switch_on_429}")
     print(f"=" * 50)
     log(f"=" * 50)
+
+    # 记住 429 自动切换开关状态，方便下次弹窗默认沿用
+    try:
+        save_settings(SettingsRequest(batch_parse_auto_switch_429=bool(auto_switch_on_429)))
+    except Exception:
+        pass
 
     # 定义日志回调函数，用于将日志发送到前端
     async def log_to_frontend(message):
@@ -2057,7 +2463,8 @@ async def batch_analyze_novel(
         novel_name=target_novel_name,
         chapter_count=chapter_count,
         thread_count=thread_count,
-        log_callback=log_to_frontend
+        log_callback=log_to_frontend,
+        auto_switch_on_429=auto_switch_on_429,
     )
 
     print(f"解析完成")
@@ -2083,6 +2490,9 @@ async def batch_analyze_novel(
         "thread_count": thread_count,
         "chapter_count": chapter_count,
         "auto_shutdown": auto_shutdown,
+        "auto_switch_on_429": auto_switch_on_429,
+        "rate_limit_exhausted": bool((parse_summary or {}).get("rate_limit_exhausted")),
+        "final_model": (parse_summary or {}).get("final_model", ""),
         "shutdown_triggered": bool(shutdown_info.get("triggered")),
         "status": "success"
     }
@@ -2112,6 +2522,9 @@ class SettingsRequest(BaseModel):
     api_key: Optional[str] = None
     base_url: Optional[str] = None
     model_name: Optional[str] = None
+    content_filter_retry_models: Optional[str] = None
+    rate_limit_retry_models: Optional[str] = None
+    batch_parse_auto_switch_429: Optional[bool] = None
     max_token: Optional[int] = None
     preload_role_count: Optional[int] = None
     bind_audio_presence_rate: Optional[float] = None
@@ -2122,6 +2535,8 @@ class SettingsRequest(BaseModel):
     watchdog_log_check_lines: Optional[int] = None
     inference_steps: Optional[int] = None
     speech_speed: Optional[float] = None
+    overlimit_paragraph_limit: Optional[int] = None
+    overlimit_char_limit: Optional[int] = None
 
 
 def get_default_settings() -> dict:
@@ -2133,6 +2548,9 @@ def get_default_settings() -> dict:
         "api_key": "",
         "base_url": "https://api.openai.com/v1",
         "model_name": "gpt-3.5-turbo",
+        "content_filter_retry_models": "",
+        "rate_limit_retry_models": "",
+        "batch_parse_auto_switch_429": False,
         "max_token": 2000,
         "preload_role_count": 5,
         "bind_audio_presence_rate": 0.4,
@@ -2142,28 +2560,34 @@ def get_default_settings() -> dict:
         "watchdog_resume_wait_seconds": 120,
         "watchdog_log_check_lines": 10,
         "inference_steps": 6,
-        "speech_speed": 0.9
+        "speech_speed": 0.9,
+        "overlimit_paragraph_limit": 100,
+        "overlimit_char_limit": 5000,
     }
 
 
 @app.get("/api/settings")
 def get_settings():
     """获取系统设置"""
-    from utils.config import OPENCODE_GO_BASE_URL
+    from utils.config import OPENCODE_GO_BASE_URL, OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS
 
     defaults = get_default_settings()
+    extra = {
+        "opencode_go_base_url": OPENCODE_GO_BASE_URL,
+        "default_content_filter_retry_models": ", ".join(OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS),
+    }
     if not os.path.exists(CONFIG_FILE):
-        return {**defaults, "opencode_go_base_url": OPENCODE_GO_BASE_URL}
+        return {**defaults, **extra}
 
     try:
         with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
             loaded = json.load(f)
-        return {**defaults, **loaded, "opencode_go_base_url": OPENCODE_GO_BASE_URL}
+        return {**defaults, **loaded, **extra}
     except Exception as e:
         print(f"读取配置文件失败: {e}")
         log(f"读取配置文件失败: {e}")
         log_error(f"读取配置文件失败: {str(e)}")
-        return {**defaults, "opencode_go_base_url": OPENCODE_GO_BASE_URL}
+        return {**defaults, **extra}
 
 
 @app.post("/api/settings")

@@ -2,7 +2,7 @@
     "database_name": "lively_database",
     "api_key": "oc_sk_5961da92b535_3pS4XsOSffkgW8RKr3JnienDAUqihfsu",
     "base_url": "https://api.minimax.cn/v1",
-    "model_name": "muse-ember-1.1-free",
+    "model_name": "iceman-contributor-free",
     "max_token": 80960,
     "max_section_length": 3000,
     "preload_role_count": 116,
@@ -17,5 +17,10 @@
     "loudness_normalize": true,
     "output_rms_target": 0.1,
     "bind_audio_presence_rate": 0.05,
-    "is_opencode_go": true
+    "is_opencode_go": true,
+    "overlimit_paragraph_limit": 300,
+    "overlimit_char_limit": 20000,
+    "content_filter_retry_models": "",
+    "rate_limit_retry_models": "iceman-contributor-free,subq-savant-1.4-free,beam-contributor",
+    "batch_parse_auto_switch_429": true
 }

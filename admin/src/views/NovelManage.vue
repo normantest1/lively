@@ -27,6 +27,7 @@
               </template>
             </el-upload>
             <el-button type="primary" @click="handleUploadBatch">上传文件</el-button>
+            <el-button type="primary" plain @click="customImportDialogVisible = true">自定义分章导入</el-button>
             <el-button type="warning" @click="handleBatchAnalyze">批量解析</el-button>
             <el-button type="success" @click="handleBatchGenerate">批量生成</el-button>
             <el-button type="primary" @click="handleShowChapterStats">小说章节对应</el-button>
@@ -350,6 +351,39 @@
             顺序模式下默认自动汇总所选小说的全部待生成章节数；前一本生成完后再自动开始下一本
           </div>
         </el-form-item>
+        <el-form-item label="429超限自动换模型">
+          <el-switch v-model="batchForm.auto_switch_on_429" @change="handleBatch429SwitchChange" />
+          <div style="color: #909399; font-size: 12px; line-height: 1.5; margin-top: 4px; width: 100%;">
+            开启后，若某模型出现 OpenCode 429 用量超限，本轮接下来所有章节和重试请求都将顺延切换至下一个备用模型，直到全部试完为止（不会改动系统默认主模型）。
+          </div>
+          <div v-if="batchForm.auto_switch_on_429" style="width: 100%; margin-top: 6px;">
+            <div
+              v-if="batchRateLimitModels.length > 0"
+              style="display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 12px; color: #606266;"
+            >
+              <span>本轮切换链：</span>
+              <el-tag size="small" type="info">{{ batchPrimaryModel || '主模型' }}</el-tag>
+              <template v-for="(m, idx) in batchRateLimitModels" :key="m">
+                <span>→</span>
+                <el-tag size="small" type="warning">{{ idx + 1 }}. {{ m }}</el-tag>
+              </template>
+            </div>
+            <el-alert
+              v-else
+              type="warning"
+              :closable="false"
+              show-icon
+              style="padding: 6px 10px;"
+            >
+              <template #title>
+                <span style="font-size: 12px;">
+                  系统设置中的「429用量超限切换模型」当前为空，超限时将不会切换模型。
+                  <el-button link type="primary" size="small" @click="goToSettingsFromBatch">去系统设置填写</el-button>
+                </span>
+              </template>
+            </el-alert>
+          </div>
+        </el-form-item>
         <el-form-item label="完成后自动关机">
           <el-switch v-model="generateForm.auto_shutdown" />
           <div style="color: #909399; font-size: 12px; line-height: 1.5; margin-top: 4px; width: 100%;">
@@ -437,6 +471,39 @@
           >
             最大: {{ batchForm.max_chapter_count ?? '—' }}
           </el-button>
+        </el-form-item>
+        <el-form-item label="429超限自动换模型">
+          <el-switch v-model="batchForm.auto_switch_on_429" @change="handleBatch429SwitchChange" />
+          <div style="color: #909399; font-size: 12px; line-height: 1.5; margin-top: 4px; width: 100%;">
+            开启后，若某模型出现 OpenCode 429 用量超限，本轮接下来所有章节和重试请求都将顺延切换至下一个备用模型，直到全部试完为止（不会改动系统默认主模型）。
+          </div>
+          <div v-if="batchForm.auto_switch_on_429" style="width: 100%; margin-top: 6px;">
+            <div
+              v-if="batchRateLimitModels.length > 0"
+              style="display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 12px; color: #606266;"
+            >
+              <span>本轮切换链：</span>
+              <el-tag size="small" type="info">{{ batchPrimaryModel || '主模型' }}</el-tag>
+              <template v-for="(m, idx) in batchRateLimitModels" :key="m">
+                <span>→</span>
+                <el-tag size="small" type="warning">{{ idx + 1 }}. {{ m }}</el-tag>
+              </template>
+            </div>
+            <el-alert
+              v-else
+              type="warning"
+              :closable="false"
+              show-icon
+              style="padding: 6px 10px;"
+            >
+              <template #title>
+                <span style="font-size: 12px;">
+                  系统设置中的「429用量超限切换模型」当前为空，超限时将不会切换模型。
+                  <el-button link type="primary" size="small" @click="goToSettingsFromBatch">去系统设置填写</el-button>
+                </span>
+              </template>
+            </el-alert>
+          </div>
         </el-form-item>
         <el-form-item label="完成后自动关机">
           <el-switch v-model="batchForm.auto_shutdown" />
@@ -581,14 +648,23 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <CustomNovelImportDialog
+      v-model="customImportDialogVisible"
+      @imported="handleCustomImported"
+    />
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, onMounted, onBeforeUnmount } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '@/api'
 import GpuResourceEstimate from '@/components/GpuResourceEstimate.vue'
+import CustomNovelImportDialog from '@/components/CustomNovelImportDialog.vue'
+
+const router = useRouter()
 
 const loading = ref(false)
 const tableData = ref([])
@@ -598,6 +674,7 @@ const formRef = ref(null)
 const uploadRef = ref(null)
 const fileList = ref([])
 const batchDialogVisible = ref(false)
+const customImportDialogVisible = ref(false)
 const novelNamesList = ref([])
 
 const selectedRows = ref([])
@@ -655,8 +732,13 @@ const batchForm = reactive({
   thread_count: 1,
   chapter_count: 1,
   max_chapter_count: null,
-  auto_shutdown: false
+  auto_shutdown: false,
+  auto_switch_on_429: false
 })
+
+const batchPrimaryModel = ref('')
+const batchRateLimitModels = ref([])
+const BATCH_429_STORAGE_KEY = 'lively_batch_parse_auto_switch_429'
 
 const availableBatchAnalyzeNovels = ref([])
 
@@ -961,6 +1043,11 @@ onMounted(() => {
   loadNovelNames()
 })
 
+const handleCustomImported = () => {
+  loadData()
+  loadNovelNames()
+}
+
 const loadNovelNames = async () => {
   try {
     const names = await api.getNovelNamesList()
@@ -970,14 +1057,63 @@ const loadNovelNames = async () => {
   }
 }
 
+const handleBatch429SwitchChange = (val) => {
+  try {
+    localStorage.setItem(BATCH_429_STORAGE_KEY, val ? '1' : '0')
+  } catch {
+    // 忽略本地存储异常
+  }
+}
+
+const goToSettingsFromBatch = () => {
+  batchDialogVisible.value = false
+  router.push('/settings')
+}
+
 const handleBatchAnalyze = async () => {
-  // 加载有待解析章节的小说列表
-  await loadAvailableBatchAnalyzeNovels()
   batchForm.parse_all = false
   batchForm.novel_name = ''
   batchForm.chapter_count = 1
   batchForm.max_chapter_count = null
   batchForm.auto_shutdown = false
+
+  // 同步读取系统设置中的 429 切换模型列表与记住的开关状态
+  const [_, settingsData] = await Promise.all([
+    loadAvailableBatchAnalyzeNovels(),
+    api.getSettings().catch(() => null)
+  ])
+
+  let rememberedSwitch = false
+  try {
+    const cached = localStorage.getItem(BATCH_429_STORAGE_KEY)
+    if (cached === '1' || cached === '0') {
+      rememberedSwitch = cached === '1'
+    } else if (settingsData) {
+      rememberedSwitch = Boolean(settingsData.batch_parse_auto_switch_429)
+    }
+  } catch {
+    rememberedSwitch = Boolean(settingsData?.batch_parse_auto_switch_429)
+  }
+
+  if (settingsData) {
+    batchPrimaryModel.value = settingsData.model_name || ''
+    const rawList = String(settingsData.rate_limit_retry_models || '').replace(/，/g, ',')
+    const seen = new Set()
+    const cleanList = []
+    rawList.split(',').forEach(part => {
+      const m = part.trim()
+      if (m && m !== batchPrimaryModel.value && !seen.has(m)) {
+        seen.add(m)
+        cleanList.push(m)
+      }
+    })
+    batchRateLimitModels.value = cleanList
+  } else {
+    batchPrimaryModel.value = ''
+    batchRateLimitModels.value = []
+  }
+
+  batchForm.auto_switch_on_429 = rememberedSwitch
   batchDialogVisible.value = true
 }
 
@@ -1055,10 +1191,15 @@ const handleBatchSubmit = async () => {
       batchForm.thread_count,
       batchForm.chapter_count,
       batchForm.parse_all,
-      batchForm.auto_shutdown
+      batchForm.auto_shutdown,
+      batchForm.auto_switch_on_429
     )
 
-    ElMessage.success('批量解析任务已提交')
+    if (res?.rate_limit_exhausted) {
+      ElMessage.warning('429 用量超限且设置中的全部模型均已用尽，已停止剩余待解析章节')
+    } else {
+      ElMessage.success('批量解析任务已提交')
+    }
     if (res?.shutdown_triggered || batchForm.auto_shutdown) {
       window.dispatchEvent(new CustomEvent('check-shutdown-status'))
     }

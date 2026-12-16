@@ -19,6 +19,72 @@ OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS = (
 )
 
 
+def parse_model_list_str(raw: Optional[str]) -> list:
+    """将英文逗号或中文逗号分隔的模型列表字符串清洗为去重且保持输入顺序的列表。"""
+    normalized = str(raw or "").replace("，", ",").replace("\n", ",")
+    seen = set()
+    result = []
+    for part in normalized.split(","):
+        name = part.strip()
+        if name and name not in seen:
+            seen.add(name)
+            result.append(name)
+    return result
+
+
+def _resolve_primary_model_name(config_data: Dict, primary_model: Optional[str] = None) -> tuple:
+    """提取规整后的主模型名与是否 OpenCode Go 模式。"""
+    is_opencode_go = bool(config_data.get("is_opencode_go", False))
+    primary = str(
+        primary_model if primary_model is not None else (config_data.get("model_name") or "")
+    ).strip()
+    if is_opencode_go and primary.startswith("opencode-go/"):
+        primary = primary[len("opencode-go/"):]
+    return is_opencode_go, primary
+
+
+def _normalize_candidate_models(raw_custom: str, is_opencode_go: bool, primary: str) -> list:
+    """将用户输入的逗号分隔模型列表规整化（去前缀/去重/剔除当前主模型/保持原序）。"""
+    parsed = parse_model_list_str(raw_custom)
+    models = []
+    for item in parsed:
+        clean_item = item[len("opencode-go/"):] if (is_opencode_go and item.startswith("opencode-go/")) else item
+        if clean_item and clean_item != primary and clean_item not in models:
+            models.append(clean_item)
+    return models
+
+
+def resolve_content_filter_fallback_models(
+    config_data: Dict,
+    primary_model: Optional[str] = None,
+) -> list:
+    """解析 AI 拒绝回答时的备用重试模型顺序。
+
+    - 若用户在系统设置中填写了 `content_filter_retry_models`（逗号分隔），无论是否开启 OpenCode Go，
+      均严格按输入顺序返回这些备用模型（自动剔除当前主模型避免无效自重试）。
+    - 若未填写自定义列表，仅在开启 OpenCode Go 时回退到系统内置列表 `OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS`。
+    """
+    is_opencode_go, primary = _resolve_primary_model_name(config_data, primary_model)
+    raw_custom = str(config_data.get("content_filter_retry_models") or "").strip()
+    if raw_custom:
+        return _normalize_candidate_models(raw_custom, is_opencode_go, primary)
+    if is_opencode_go:
+        return [model for model in OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS if model != primary]
+    return []
+
+
+def resolve_rate_limit_fallback_models(
+    config_data: Dict,
+    primary_model: Optional[str] = None,
+) -> list:
+    """解析 429 用量超限时的全局切换备用模型列表（仅以用户在系统设置中填写的为准，留空则返回空列表）。"""
+    is_opencode_go, primary = _resolve_primary_model_name(config_data, primary_model)
+    raw_custom = str(config_data.get("rate_limit_retry_models") or "").strip()
+    if not raw_custom:
+        return []
+    return _normalize_candidate_models(raw_custom, is_opencode_go, primary)
+
+
 def resolve_llm_connection(
     config_data: Dict,
     protocol: str = "openai",

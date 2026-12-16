@@ -16,6 +16,9 @@
           <el-menu-item index="/novels">
             <span>章节管理</span>
           </el-menu-item>
+          <el-menu-item index="/overlimit-novels">
+            <span>小说超限管理</span>
+          </el-menu-item>
           <el-menu-item index="/novel-names">
             <span>小说名管理</span>
           </el-menu-item>

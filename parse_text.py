@@ -6,9 +6,10 @@ from peewee import fn
 
 from bean.beans import RoleAudio, Role
 from utils.config import (
-    OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS,
     load_config,
+    resolve_content_filter_fallback_models,
     resolve_llm_connection,
+    resolve_rate_limit_fallback_models,
 )
 from logger import log as logger_log, log_error
 config_path = Path(__file__).resolve().parent / "config/lively_config.json"
@@ -232,6 +233,37 @@ class DynamicConcurrentProcessor:
         self.is_opencode_go = conn["is_opencode_go"]
         self.base_url = conn["base_url"]
         self.model_name = conn["model_name"]
+        retry_models_raw = config.get("content_filter_retry_models")
+        if retry_models_raw is None and config_path.exists():
+            retry_models_raw = load_config(config_path, "content_filter_retry_models")
+        self.content_filter_retry_models = resolve_content_filter_fallback_models(
+            {
+                "is_opencode_go": self.is_opencode_go,
+                "model_name": self.model_name,
+                "content_filter_retry_models": retry_models_raw or "",
+            },
+            primary_model=self.model_name,
+        )
+        self.auto_switch_on_429 = bool(config.get("auto_switch_on_429", False))
+        rate_limit_models_raw = config.get("rate_limit_retry_models")
+        if rate_limit_models_raw is None and config_path.exists():
+            rate_limit_models_raw = load_config(config_path, "rate_limit_retry_models")
+        self.rate_limit_retry_models = (
+            resolve_rate_limit_fallback_models(
+                {
+                    "is_opencode_go": self.is_opencode_go,
+                    "model_name": self.model_name,
+                    "rate_limit_retry_models": rate_limit_models_raw or "",
+                },
+                primary_model=self.model_name,
+            )
+            if self.auto_switch_on_429
+            else []
+        )
+        self.rate_limit_models: List[str] = [self.model_name] + list(self.rate_limit_retry_models)
+        self._active_model_index: int = 0
+        self._rate_limit_exhausted: bool = False
+        self._exhausted_429_models: set = set()
 
         # 创建线程池用于执行同步的流式请求（按需惰性创建线程，无人工人数上限）
         self.thread_pool = concurrent.futures.ThreadPoolExecutor(
@@ -321,6 +353,74 @@ class DynamicConcurrentProcessor:
             clean_thinking_content("".join(refusal_parts)),
         )
 
+    def get_active_model(self) -> str:
+        """获取当前全局生效的模型名称（开启 429 自动切换时会随切换进度同步更新）。"""
+        if self.rate_limit_models:
+            idx = min(self._active_model_index, len(self.rate_limit_models) - 1)
+            return self.rate_limit_models[idx]
+        return self.model_name
+
+    def should_stop(self) -> bool:
+        """判断是否因手动取消或所有 429 模型耗尽而需停止后续待解析任务。"""
+        return self.is_cancelled() or self._rate_limit_exhausted
+
+    def _advance_model_on_rate_limit(self, failed_model: str, db_id, last_error_text: str) -> Optional[str]:
+        """并发安全地推进全局 429 模型索引（只在失败模型仍为当前全局活跃模型时推进一次）。"""
+        if not self.auto_switch_on_429 or not self.rate_limit_models:
+            return self.get_active_model()
+
+        self._exhausted_429_models.add(failed_model)
+        current_active = self.get_active_model()
+        if current_active != failed_model:
+            return current_active
+
+        while self._active_model_index + 1 < len(self.rate_limit_models):
+            self._active_model_index += 1
+            candidate = self.rate_limit_models[self._active_model_index]
+            if candidate not in self._exhausted_429_models:
+                log(
+                    f"🔄 章节 {db_id} 触发 429 用量超限 (model={failed_model})，"
+                    f"全局切换后续及重试模型为 {candidate}（第 {self._active_model_index}/{len(self.rate_limit_models) - 1} 个备用模型）"
+                )
+                return candidate
+
+        if not self._rate_limit_exhausted:
+            self._rate_limit_exhausted = True
+            log(
+                f"🛑 章节 {db_id} 模型 {failed_model} 触发 429 用量超限，设置中全部模型均已尝试完毕，停止剩余待解析章节: {last_error_text}"
+            )
+        return None
+
+    @staticmethod
+    def _is_rate_limit_error(exc: Exception) -> bool:
+        """判断异常是否为 OpenCode / OpenAI API 429 用量或限流超限错误。"""
+        if isinstance(exc, openai.RateLimitError):
+            return True
+        if getattr(exc, "status_code", None) == 429:
+            return True
+        parts = [str(exc)]
+        for attr in ("code", "body"):
+            value = getattr(exc, attr, None)
+            if value:
+                parts.append(str(value))
+        message = " ".join(parts).lower()
+        markers = (
+            "error code: 429",
+            "status code: 429",
+            "http 429",
+            "429 too many requests",
+            "rate_limit_exceeded",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "quota exceeded",
+            "insufficient_quota",
+            "用量超限",
+            "超出配额",
+            "限流",
+        )
+        return any(marker in message for marker in markers)
+
     @staticmethod
     def _is_content_refusal_error(exc: Exception) -> bool:
         """判断异常是否由上游内容安全策略拒绝引起。"""
@@ -378,13 +478,13 @@ class DynamicConcurrentProcessor:
             return False
 
     async def _sleep_with_cancel(self, seconds: float) -> bool:
-        """可被取消信号打断的退避等待；若期间取消则返回 True。"""
+        """可被取消信号或 429 全耗尽信号打断的退避等待；若需中止则返回 True。"""
         deadline = time.monotonic() + max(0.0, float(seconds))
         while time.monotonic() < deadline:
-            if self.is_cancelled():
+            if self.should_stop():
                 return True
             await asyncio.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
-        return self.is_cancelled()
+        return self.should_stop()
 
     async def send_request(
         self,
@@ -395,23 +495,22 @@ class DynamicConcurrentProcessor:
     ) -> Dict:
         """
         发送单个请求到 OpenAI API
-        使用线程池执行流式请求，避免阻塞事件循环。
-        内容安全拒绝时切换下一个备用模型重试；其它错误使用当前模型重试，最多重试 max_retries 次。
+        - 429 用量超限（开启全局开关时）：推进全局模型到下一个备用模型，此后所有新请求与重试均使用新模型，直至全部模型耗尽。
+        - 内容安全拒绝：仅对当前章节按顺序切换拒绝回答备用模型重试。
+        - 其它瞬时错误：使用当前模型按重试次数重试。
         """
         retry_limit = self.max_retries if max_retries is None else max(0, int(max_retries))
         loop = asyncio.get_running_loop()
 
-        current_model = self.model_name
-        fallback_models: List[str] = []
-        if self.is_opencode_go:
-            fallback_models = [
-                model for model in OPENCODE_GO_CONTENT_FILTER_FALLBACK_MODELS
-                if model != self.model_name
-            ]
+        fallback_models: List[str] = list(getattr(self, "content_filter_retry_models", []) or [])
+        refusal_override_model: Optional[str] = None
         next_fallback_index = 0
+        non_refusal_failures = 0
+        rate_limit_hops = 0
+        attempt = 0
         last_error_text = "未知解析错误"
 
-        for attempt in range(retry_limit + 1):
+        while True:
             if self.is_cancelled():
                 return {
                     'task_id': task_id,
@@ -421,10 +520,26 @@ class DynamicConcurrentProcessor:
                     'retries_used': attempt,
                     'timestamp': time.time(),
                 }
+            if self.auto_switch_on_429 and self._rate_limit_exhausted:
+                return {
+                    'task_id': task_id,
+                    'db_id': db_id,
+                    'status': 'error',
+                    'error': '429 用量超限且设置中全部备用模型均已耗尽，停止解析',
+                    'rate_limit_exhausted': True,
+                    'retries_used': attempt,
+                    'timestamp': time.time(),
+                }
 
-            used_model = current_model
-            reasoning_effort = "low" if used_model != self.model_name else None
+            if refusal_override_model and refusal_override_model not in self._exhausted_429_models:
+                used_model = refusal_override_model
+            else:
+                refusal_override_model = None
+                used_model = self.get_active_model()
+
+            reasoning_effort = "low" if (self.is_opencode_go and used_model != self.model_name) else None
             refusal_triggered = False
+            rate_limit_triggered = False
 
             try:
                 # 在线程池中执行同步流式请求
@@ -471,54 +586,113 @@ class DynamicConcurrentProcessor:
                     }
             except Exception as e:
                 last_error_text = str(e)
-                refusal_triggered = self._is_content_refusal_error(e)
+                rate_limit_triggered = bool(self.auto_switch_on_429 and self._is_rate_limit_error(e))
+                refusal_triggered = (not rate_limit_triggered) and self._is_content_refusal_error(e)
                 log_error(
                     f"send_request 发送请求失败 (task_id={task_id}, db_id={db_id}, "
-                    f"attempt={attempt + 1}/{retry_limit + 1}, model={used_model}): {str(e)}"
+                    f"attempt={attempt + 1}, model={used_model}): {str(e)}"
                 )
 
-            if attempt >= retry_limit:
-                break
+            if rate_limit_triggered:
+                rate_limit_hops += 1
+                refusal_override_model = None
+                next_global = self._advance_model_on_rate_limit(used_model, db_id, last_error_text)
+                if next_global is None or rate_limit_hops > len(self.rate_limit_models) + 1:
+                    return {
+                        'task_id': task_id,
+                        'db_id': db_id,
+                        'status': 'error',
+                        'error': last_error_text,
+                        'rate_limit_exhausted': True,
+                        'retries_used': attempt,
+                        'timestamp': time.time(),
+                    }
+                wait_seconds = 0.5
+                if await self._sleep_with_cancel(wait_seconds):
+                    if self.is_cancelled():
+                        return {
+                            'task_id': task_id,
+                            'db_id': db_id,
+                            'status': 'error',
+                            'error': '任务已取消',
+                            'retries_used': attempt + 1,
+                            'timestamp': time.time(),
+                        }
+                    return {
+                        'task_id': task_id,
+                        'db_id': db_id,
+                        'status': 'error',
+                        'error': '429 用量超限且设置中全部备用模型均已耗尽，停止解析',
+                        'rate_limit_exhausted': True,
+                        'retries_used': attempt + 1,
+                        'timestamp': time.time(),
+                    }
+                attempt += 1
+                continue
 
-            wait_seconds = min(2 ** attempt, 5)
-            next_model = current_model
             if refusal_triggered:
-                if next_fallback_index < len(fallback_models):
-                    next_model = fallback_models[next_fallback_index]
+                next_candidate = None
+                while next_fallback_index < len(fallback_models):
+                    cand = fallback_models[next_fallback_index]
                     next_fallback_index += 1
+                    if cand != used_model and cand not in self._exhausted_429_models:
+                        next_candidate = cand
+                        break
+
+                if next_candidate is not None and (max_retries is None or attempt < retry_limit):
+                    refusal_override_model = next_candidate
+                    wait_seconds = min(2 ** attempt, 5)
                     log(
-                        f"⚠️ 章节 {db_id} 模型内容安全拒绝回答，切换备用模型 {next_model}，"
-                        f"{wait_seconds}秒后进行第 {attempt + 1}/{retry_limit} 次重试: {last_error_text}"
+                        f"⚠️ 章节 {db_id} 模型内容安全拒绝回答，按顺序切换备用模型 {next_candidate}（第 {next_fallback_index}/{len(fallback_models)} 个），"
+                        f"{wait_seconds}秒后重试: {last_error_text}"
                     )
-                else:
+                elif attempt < retry_limit:
+                    wait_seconds = min(2 ** attempt, 5)
                     log(
                         f"⚠️ 章节 {db_id} 模型内容安全拒绝回答，没有可用的备用模型，"
-                        f"{wait_seconds}秒后使用当前模型 {current_model} 进行第 {attempt + 1}/{retry_limit} 次重试"
+                        f"{wait_seconds}秒后使用当前模型 {used_model} 进行重试"
                     )
+                else:
+                    break
             else:
+                non_refusal_failures += 1
+                refusal_override_model = None
+                if non_refusal_failures > retry_limit:
+                    break
+                wait_seconds = min(2 ** (non_refusal_failures - 1), 5)
                 log(
-                    f"⚠️ 章节 {db_id} 解析出错，{wait_seconds}秒后使用当前模型 {current_model} 进行第 "
-                    f"{attempt + 1}/{retry_limit} 次重试: {last_error_text}"
+                    f"⚠️ 章节 {db_id} 解析出错，{wait_seconds}秒后使用当前模型 {self.get_active_model()} 进行第 "
+                    f"{non_refusal_failures}/{retry_limit} 次重试: {last_error_text}"
                 )
 
             if await self._sleep_with_cancel(wait_seconds):
+                if self.is_cancelled():
+                    return {
+                        'task_id': task_id,
+                        'db_id': db_id,
+                        'status': 'error',
+                        'error': '任务已取消',
+                        'retries_used': attempt + 1,
+                        'timestamp': time.time(),
+                    }
                 return {
                     'task_id': task_id,
                     'db_id': db_id,
                     'status': 'error',
-                    'error': '任务已取消',
+                    'error': '429 用量超限且设置中全部备用模型均已耗尽，停止解析',
+                    'rate_limit_exhausted': True,
                     'retries_used': attempt + 1,
                     'timestamp': time.time(),
                 }
-            current_model = next_model
+            attempt += 1
 
-        log(f"❌ 章节 {db_id} 重试 {retry_limit} 次后仍解析失败: {last_error_text}")
+        log(f"❌ 章节 {db_id} 重试后仍解析失败: {last_error_text}")
         return {
             'task_id': task_id,
             'db_id': db_id,  # 添加数据库ID
             'status': 'error',
             'error': last_error_text,
-            'retries_used': retry_limit,
+            'retries_used': attempt,
             'timestamp': time.time(),
         }
 
@@ -551,6 +725,24 @@ class DynamicConcurrentProcessor:
                 task_id = task['id']
                 text = task['text']
                 db_id = task.get('db_id')  # 获取数据库ID
+
+                if self.auto_switch_on_429 and self._rate_limit_exhausted:
+                    self.stats['failed'] += 1
+                    result = {
+                        'task_id': task_id,
+                        'db_id': db_id,
+                        'status': 'error',
+                        'error': '429 用量超限且设置中全部备用模型均已耗尽，停止解析',
+                        'rate_limit_exhausted': True,
+                        'retries_used': 0,
+                        'timestamp': time.time(),
+                    }
+                    await self.result_queue.put(result)
+                    if self.on_progress_callback:
+                        processed = self.stats['completed'] + self.stats['failed']
+                        await self.on_progress_callback(processed, self.stats['total'])
+                    self.task_queue.task_done()
+                    continue
 
                 log(
                     f"[Worker-{worker_id}] 开始处理任务 {task_id} (数据库ID: {db_id}, 剩余队列: {self.task_queue.qsize()})")
@@ -617,8 +809,11 @@ class DynamicConcurrentProcessor:
         Returns:
             处理结果列表
         """
-        # 重置取消标志
+        # 重置状态标志
         self._cancel_requested = False
+        self._active_model_index = 0
+        self._rate_limit_exhausted = False
+        self._exhausted_429_models = set()
 
         # 初始化
         self.stats = {
@@ -798,7 +993,7 @@ class DynamicConcurrentProcessorWithParser(DynamicConcurrentProcessor):
                 initial_worker_completed
                 and ((result.get('status') != 'success') or self._is_parse_failure(result))
                 and retries_used < self.max_retries
-                and not self.is_cancelled()
+                and not self.should_stop()
             ):
                 retries_used += 1
                 wait_seconds = min(2 ** (retries_used - 1), 5)
@@ -848,6 +1043,9 @@ class DynamicConcurrentProcessorWithParser(DynamicConcurrentProcessor):
         """重写process方法，使用带解析的结果收集器"""
         # 初始化
         self._cancel_requested = False
+        self._active_model_index = 0
+        self._rate_limit_exhausted = False
+        self._exhausted_429_models = set()
         self._task_texts = {i: text for i, (text, _) in enumerate(texts_with_ids)}
         self.stats = {
             'total': len(texts_with_ids),
@@ -912,16 +1110,16 @@ class DynamicConcurrentProcessorWithParser(DynamicConcurrentProcessor):
 
         return results
 
-async def async_parse_text(novel_name=None, chapter_count=None, thread_count=None, log_callback=None, cancel_event=None):
+async def async_parse_text(
+    novel_name=None,
+    chapter_count=None,
+    thread_count=None,
+    log_callback=None,
+    cancel_event=None,
+    auto_switch_on_429: Optional[bool] = None,
+):
     """
-    修改后的main函数，支持自定义日志输出和取消事件
-
-    Args:
-        novel_name: 小说名称，如果为None则按create_time升序查询所有current_state=1的章节
-        chapter_count: 章节数量限制，如果为None则使用默认值30
-        thread_count: 线程数，如果为None则使用默认值10
-        log_callback: 日志回调函数，接收字符串参数，用于将日志发送到前端
-        cancel_event: 取消事件，用于接收取消信号
+    修改后的main函数，支持自定义日志输出、取消事件与 429 用量超限全局切换模型开关
     """
     global log_callback_global
     log_callback_global = log_callback
@@ -939,12 +1137,20 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
     config = Config()
     # 使用传入的线程数或默认值10
     actual_thread_count = thread_count if thread_count else 10
+    resolved_auto_switch_429 = (
+        bool(auto_switch_on_429)
+        if auto_switch_on_429 is not None
+        else bool(load_config(config_path, "batch_parse_auto_switch_429"))
+    )
 
     config.config_data = {
         "is_opencode_go": bool(load_config(config_path, "is_opencode_go")),
         "api_key": load_config(config_path, "api_key"),
         "base_url": load_config(config_path, "base_url"),
         "model_name": load_config(config_path, "model_name"),
+        "content_filter_retry_models": load_config(config_path, "content_filter_retry_models") or "",
+        "rate_limit_retry_models": load_config(config_path, "rate_limit_retry_models") or "",
+        "auto_switch_on_429": resolved_auto_switch_429,
         "max_concurrent_requests": actual_thread_count,  # 使用传入的线程数
     }
     resolved_conn = resolve_llm_connection(config.config_data, protocol="openai")
@@ -1214,6 +1420,8 @@ async def async_parse_text(novel_name=None, chapter_count=None, thread_count=Non
         "success_count": sum(1 for r in results_with_parse if r.get('status') == 'success'),
         "fail_count": sum(1 for r in results_with_parse if r.get('status') != 'success'),
         "cancelled": False,
+        "rate_limit_exhausted": bool(getattr(processor_with_parse, "_rate_limit_exhausted", False)),
+        "final_model": processor_with_parse.get_active_model(),
     }
 
 def _get_excluded_fallback_audio_names(novel_name: str) -> tuple[list, list]:
