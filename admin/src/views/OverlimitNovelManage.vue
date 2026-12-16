@@ -110,64 +110,32 @@
       </div>
 
       <!-- 实时扫描进度条与详细信息卡片 -->
-      <div v-if="scanProgress.status !== 'idle'" class="scan-progress-card">
-        <div class="progress-top-row">
-          <div class="progress-status-left">
-            <el-tag
-              :type="scanProgress.status === 'scanning' ? 'primary' : scanProgress.status === 'stopped' ? 'warning' : scanProgress.status === 'error' ? 'danger' : 'success'"
-              size="small"
-              effect="dark"
-            >
-              {{ scanStatusLabel }}
-            </el-tag>
-            <span class="progress-count-text">
-              已扫描 <strong>{{ scanProgress.scanned }}</strong> / <strong>{{ scanProgress.total }}</strong> 条章节记录
-              <template v-if="scanProgress.total > 0">（{{ scanProgress.percent }}%）</template>
-            </span>
-          </div>
-          <div class="progress-timing-right">
-            <span>已耗时：<strong>{{ formatDuration(scanProgress.elapsedMs) }}</strong></span>
-            <span v-if="scanProgress.status === 'scanning' && scanSpeed > 0">
-              · 速度约 {{ scanSpeed }} 条/秒 · 预计剩余 {{ etaText }}
-            </span>
-          </div>
-        </div>
-
-        <el-progress
-          :percentage="scanProgress.percent"
-          :status="scanProgressBarStatus"
-          :stroke-width="14"
-          :striped="scanProgress.status === 'scanning'"
-          :striped-flow="scanProgress.status === 'scanning'"
-          style="margin: 8px 0 10px;"
-        />
-
-        <div class="progress-details-grid">
-          <div class="detail-pill">
-            <span class="pill-label">{{ scanProgress.status === 'scanning' ? '当前扫描到：' : '最后扫描位置：' }}</span>
-            <span v-if="scanProgress.currentId" class="pill-value" :title="`《${scanProgress.currentNovel}》 ${scanProgress.currentChapter}`">
-              ID {{ scanProgress.currentId }} · 《{{ scanProgress.currentNovel || '-' }}》 · {{ scanProgress.currentChapter || '无章节名' }}
-            </span>
-            <span v-else class="pill-value muted">准备中...</span>
-          </div>
-
-          <div class="detail-pill detail-stats-pill">
-            <span class="pill-label">实时发现：</span>
-            <span class="pill-value">
-              涉及 <strong>{{ scanResult.novel_count }}</strong> 本小说，共 <strong class="danger-num">{{ scanResult.overlimit_total }}</strong> 条超限
-            </span>
-            <el-tag v-if="overlimitBreakdown.paragraph > 0" size="small" type="danger" effect="plain">
-              段落超限 {{ overlimitBreakdown.paragraph }}
-            </el-tag>
-            <el-tag v-if="overlimitBreakdown.char > 0" size="small" type="warning" effect="plain">
-              字数超限 {{ overlimitBreakdown.char }}
-            </el-tag>
-            <el-tag v-if="overlimitBreakdown.broken > 0" size="small" type="info" effect="plain">
-              JSON损坏 {{ overlimitBreakdown.broken }}
-            </el-tag>
-          </div>
-        </div>
-      </div>
+      <ProgressStatusCard
+        :status="scanProgress.status"
+        :scanned="scanProgress.scanned"
+        :total="scanProgress.total"
+        :percent="scanProgress.percent"
+        :elapsed-ms="scanProgress.elapsedMs"
+        :current-id="scanProgress.currentId"
+        :current-novel="scanProgress.currentNovel"
+        :current-chapter="scanProgress.currentChapter"
+      >
+        <template #stats>
+          <span class="pill-label">实时发现：</span>
+          <span class="pill-value">
+            涉及 <strong>{{ scanResult.novel_count }}</strong> 本小说，共 <strong class="danger-num">{{ scanResult.overlimit_total }}</strong> 条超限
+          </span>
+          <el-tag v-if="overlimitBreakdown.paragraph > 0" size="small" type="danger" effect="plain">
+            段落超限 {{ overlimitBreakdown.paragraph }}
+          </el-tag>
+          <el-tag v-if="overlimitBreakdown.char > 0" size="small" type="warning" effect="plain">
+            字数超限 {{ overlimitBreakdown.char }}
+          </el-tag>
+          <el-tag v-if="overlimitBreakdown.broken > 0" size="small" type="info" effect="plain">
+            JSON损坏 {{ overlimitBreakdown.broken }}
+          </el-tag>
+        </template>
+      </ProgressStatusCard>
 
       <!-- 按小说汇总芯片区 -->
       <div v-if="scanResult.novels_summary.length > 0" class="novel-summary-box">
@@ -524,8 +492,9 @@
       width="980px"
       top="4vh"
       :close-on-click-modal="false"
+      @close="handleCloseBatchPreviewDialog"
     >
-      <div v-loading="batchSplitPreviewLoading">
+      <div>
         <el-alert
           type="info"
           :closable="false"
@@ -537,6 +506,37 @@
             200~330 条 → 均分 2 条（余数加在第一条）；超过 330 条 → 每条 165 条切分，若最后一条不足 80 条则改用当前分割条数均分并把余数加在第一条。分割后插入到原 ID 位置，后续所有章节 ID 自动顺延，章节名按（一）、（二）、（三）递增。
           </template>
         </el-alert>
+
+        <!-- 一键分割预览实时进度条与详细信息 -->
+        <ProgressStatusCard
+          :status="batchPreviewProgress.status"
+          :scanned="batchPreviewProgress.scanned"
+          :total="batchPreviewProgress.total"
+          :percent="batchPreviewProgress.percent"
+          :elapsed-ms="batchPreviewProgress.elapsedMs"
+          :current-id="batchPreviewProgress.currentId"
+          :current-novel="batchPreviewProgress.currentNovel"
+          :current-chapter="batchPreviewProgress.currentChapter"
+          :status-labels="{ scanning: '正在生成预览方案', done: '预览方案生成完成', stopped: '已停止预览', error: '预览生成异常' }"
+          action-text="已演算"
+          unit-name="章"
+          location-active-label="正在计算："
+          location-done-label="最后计算章节："
+          :show-stop="true"
+          stop-button-text="停止预览"
+          @stop="handleStopBatchPreview"
+        >
+          <template #stats>
+            <span class="pill-label">实时汇总：</span>
+            <span class="pill-value">
+              可分割 <strong class="danger-num">{{ batchSplitPlan ? batchSplitPlan.eligible_count : 0 }}</strong> 章 →
+              拆出 <strong>{{ batchSplitPlan ? batchSplitPlan.total_new_parts : 0 }}</strong> 条
+              <template v-if="batchSplitPlan && batchSplitPlan.skipped_count > 0">
+                · 已跳过 {{ batchSplitPlan.skipped_count }} 章
+              </template>
+            </span>
+          </template>
+        </ProgressStatusCard>
 
         <template v-if="batchSplitPlan">
           <div class="batch-summary-bar">
@@ -560,7 +560,7 @@
             :data="batchSplitPlan.eligible_items"
             size="small"
             border
-            max-height="320"
+            max-height="300"
           >
             <el-table-column prop="original_id" label="原 ID" width="75" />
             <el-table-column prop="novel_name" label="小说名" width="140" show-overflow-tooltip />
@@ -590,7 +590,7 @@
             </el-table-column>
           </el-table>
 
-          <div v-else class="empty-tip">
+          <div v-else-if="!batchSplitPreviewLoading" class="empty-tip">
             当前待处理范围内没有达到 200 条以上的章节（可在列表单行点击「拆分」手动处理 &lt;200 条的章节）
           </div>
 
@@ -629,6 +629,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '@/api'
+import ProgressStatusCard from '@/components/ProgressStatusCard.vue'
 
 const loading = ref(false)
 const savingThresholds = ref(false)
@@ -716,8 +717,22 @@ const batchSplitDialogVisible = ref(false)
 const batchSplitPreviewLoading = ref(false)
 const batchSplitSubmitting = ref(false)
 const batchSplitPlan = ref(null)
+const batchPreviewProgress = reactive({
+  status: 'idle',
+  scanned: 0,
+  total: 0,
+  percent: 0,
+  currentId: 0,
+  currentNovel: '',
+  currentChapter: '',
+  elapsedMs: 0
+})
 
 let splitPreviewTimer = null
+let batchPreviewSeq = 0
+let batchPreviewAbortController = null
+let batchPreviewTimerId = null
+let batchPreviewStartAt = 0
 
 const availableNovelNames = computed(() => {
   const merged = new Set(novelNamesList.value || [])
@@ -737,35 +752,6 @@ const filteredParagraphs = computed(() => {
   return list.filter(p => (p.text || '').toLowerCase().includes(kw))
 })
 
-const scanStatusLabel = computed(() => {
-  const map = {
-    idle: '等待扫描',
-    scanning: '正在扫描',
-    done: '扫描完成',
-    stopped: '已停止扫描',
-    error: '扫描异常'
-  }
-  return map[scanProgress.status] || ''
-})
-
-const scanProgressBarStatus = computed(() => {
-  if (scanProgress.status === 'done') return 'success'
-  if (scanProgress.status === 'stopped') return 'warning'
-  if (scanProgress.status === 'error') return 'exception'
-  return ''
-})
-
-const scanSpeed = computed(() => {
-  if (scanProgress.elapsedMs < 150 || scanProgress.scanned === 0) return 0
-  return Math.round((scanProgress.scanned / scanProgress.elapsedMs) * 1000)
-})
-
-const etaText = computed(() => {
-  if (scanSpeed.value <= 0 || scanProgress.total <= scanProgress.scanned) return '计算中...'
-  const remSec = (scanProgress.total - scanProgress.scanned) / scanSpeed.value
-  return formatDuration(remSec * 1000)
-})
-
 const overlimitBreakdown = computed(() => {
   let paragraph = 0
   let char = 0
@@ -777,14 +763,6 @@ const overlimitBreakdown = computed(() => {
   })
   return { paragraph, char, broken }
 })
-
-const formatDuration = (ms) => {
-  const totalSec = Math.max(0, ms / 1000)
-  if (totalSec < 60) return `${totalSec.toFixed(1)} 秒`
-  const mins = Math.floor(totalSec / 60)
-  const secs = Math.floor(totalSec % 60)
-  return `${mins} 分 ${secs} 秒`
-}
 
 const getStateName = (state) => {
   const map = { 1: '已分片待解析', 2: '已解析待合成', 3: '已合成语音' }
@@ -1038,17 +1016,144 @@ const buildBatchAutoSplitPayload = (dryRun) => {
   return payload
 }
 
+const stopBatchPreviewTimer = () => {
+  if (batchPreviewTimerId) {
+    clearInterval(batchPreviewTimerId)
+    batchPreviewTimerId = null
+  }
+}
+
+const abortBatchPreview = () => {
+  batchPreviewSeq += 1
+  if (batchPreviewAbortController) {
+    batchPreviewAbortController.abort()
+    batchPreviewAbortController = null
+  }
+  stopBatchPreviewTimer()
+}
+
+const handleStopBatchPreview = () => {
+  abortBatchPreview()
+  batchPreviewProgress.elapsedMs = batchPreviewStartAt ? (Date.now() - batchPreviewStartAt) : batchPreviewProgress.elapsedMs
+  batchPreviewProgress.status = 'stopped'
+  batchSplitPreviewLoading.value = false
+  ElMessage.info(`已停止预览计算，保留已演算出的 ${batchSplitPlan.value?.eligible_count || 0} 章方案`)
+}
+
+const handleCloseBatchPreviewDialog = () => {
+  abortBatchPreview()
+  batchSplitPreviewLoading.value = false
+}
+
 const handleOpenBatchAutoSplit = async () => {
+  abortBatchPreview()
   batchSplitDialogVisible.value = true
   batchSplitPreviewLoading.value = true
-  batchSplitPlan.value = null
+  batchSplitPlan.value = {
+    eligible_count: 0,
+    skipped_count: 0,
+    total_new_parts: 0,
+    total_shift_delta: 0,
+    state3_after_count: 0,
+    eligible_items: [],
+    skipped_items: []
+  }
+
+  const candidateRows = (selectedRows.value.length > 0 ? [...selectedRows.value] : [...scanResult.items])
+    .sort((a, b) => a.id - b.id)
+
+  const mySeq = batchPreviewSeq
+  batchPreviewAbortController = new AbortController()
+  const signal = batchPreviewAbortController.signal
+
+  batchPreviewStartAt = Date.now()
+  Object.assign(batchPreviewProgress, {
+    status: 'scanning',
+    scanned: 0,
+    total: candidateRows.length,
+    percent: 0,
+    currentId: 0,
+    currentNovel: '',
+    currentChapter: '',
+    elapsedMs: 0
+  })
+
+  batchPreviewTimerId = setInterval(() => {
+    if (batchPreviewProgress.status === 'scanning') {
+      batchPreviewProgress.elapsedMs = Date.now() - batchPreviewStartAt
+    }
+  }, 100)
+
   try {
-    batchSplitPlan.value = await api.batchAutoSplitOverlimit(buildBatchAutoSplitPayload(true))
+    if (candidateRows.length === 0) {
+      const res = await api.batchAutoSplitOverlimit(buildBatchAutoSplitPayload(true), { signal, silent: true })
+      if (mySeq !== batchPreviewSeq) return
+      batchSplitPlan.value = res
+      batchPreviewProgress.total = res.scanned_count || 0
+      batchPreviewProgress.scanned = res.scanned_count || 0
+    } else {
+      const chunkSize = Math.max(5, Math.min(25, Math.ceil(candidateRows.length / 12)))
+      let cumulativeDelta = 0
+      let isLastChunk = false
+
+      for (let i = 0; i < candidateRows.length; i += chunkSize) {
+        if (mySeq !== batchPreviewSeq) return
+        const chunkRows = candidateRows.slice(i, i + chunkSize)
+        isLastChunk = (i + chunkSize >= candidateRows.length)
+
+        const payload = buildBatchAutoSplitPayload(true)
+        payload.novel_ids = chunkRows.map(r => r.id)
+        payload.initial_cumulative_delta = cumulativeDelta
+        payload.include_state3_count = false
+
+        const res = await api.batchAutoSplitOverlimit(payload, { signal, silent: true })
+        if (mySeq !== batchPreviewSeq) return
+
+        const lastRow = chunkRows[chunkRows.length - 1]
+        batchPreviewProgress.scanned += chunkRows.length
+        batchPreviewProgress.currentId = lastRow.id
+        batchPreviewProgress.currentNovel = lastRow.novel_name || ''
+        batchPreviewProgress.currentChapter = lastRow.chapter_names || ''
+        batchPreviewProgress.percent = isLastChunk
+          ? 99
+          : Math.min(99, Math.round((batchPreviewProgress.scanned / candidateRows.length) * 100))
+
+        cumulativeDelta = Number(res.total_shift_delta ?? (cumulativeDelta + (res.batch_shift_delta || 0)))
+        batchSplitPlan.value.eligible_items.push(...(res.eligible_items || []))
+        batchSplitPlan.value.skipped_items.push(...(res.skipped_items || []))
+        batchSplitPlan.value.eligible_count = batchSplitPlan.value.eligible_items.length
+        batchSplitPlan.value.skipped_count = batchSplitPlan.value.skipped_items.length
+        batchSplitPlan.value.total_new_parts += Number(res.total_new_parts || 0)
+        batchSplitPlan.value.total_shift_delta = cumulativeDelta
+      }
+
+      // 仅对最终确认到的最小待拆 ID 查一次下游已合成语音章节数
+      if (batchSplitPlan.value.eligible_items.length > 0) {
+        const checkStateRes = await api.batchAutoSplitOverlimit({
+          novel_ids: [batchSplitPlan.value.eligible_items[0].original_id],
+          dry_run: true,
+          include_state3_count: true
+        }, { signal, silent: true })
+        if (mySeq !== batchPreviewSeq) return
+        batchSplitPlan.value.state3_after_count = Number(checkStateRes.state3_after_count || 0)
+      }
+    }
+
+    if (mySeq !== batchPreviewSeq) return
+    batchPreviewProgress.elapsedMs = Date.now() - batchPreviewStartAt
+    batchPreviewProgress.percent = 100
+    batchPreviewProgress.status = 'done'
   } catch (err) {
+    if (mySeq !== batchPreviewSeq) return
+    batchPreviewProgress.elapsedMs = Date.now() - batchPreviewStartAt
+    batchPreviewProgress.status = 'error'
     console.error('预览一键分割方案失败:', err)
-    batchSplitDialogVisible.value = false
+    ElMessage.error(err.response?.data?.detail || err.message || '预览一键分割方案失败')
   } finally {
-    batchSplitPreviewLoading.value = false
+    if (mySeq === batchPreviewSeq) {
+      stopBatchPreviewTimer()
+      batchSplitPreviewLoading.value = false
+    }
   }
 }
 
@@ -1056,7 +1161,9 @@ const handleConfirmBatchAutoSplit = async () => {
   if (!batchSplitPlan.value || batchSplitPlan.value.eligible_count === 0) return
   batchSplitSubmitting.value = true
   try {
-    const res = await api.batchAutoSplitOverlimit(buildBatchAutoSplitPayload(false))
+    const payload = buildBatchAutoSplitPayload(false)
+    payload.novel_ids = batchSplitPlan.value.eligible_items.map(it => it.original_id)
+    const res = await api.batchAutoSplitOverlimit(payload)
     ElMessage.success(
       `一键分割成功！已处理 ${res.eligible_count} 章 → 共生成 ${res.total_new_parts} 条记录，后续累计顺延 +${res.total_shift_delta}` +
       (res.skipped_count > 0 ? `（跳过 ${res.skipped_count} 章不足200条）` : '')
@@ -1222,6 +1329,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   abortOngoingScan()
+  abortBatchPreview()
   if (scanDebounceTimer) {
     clearTimeout(scanDebounceTimer)
     scanDebounceTimer = null
@@ -1292,49 +1400,6 @@ onBeforeUnmount(() => {
   line-height: 1.5;
 }
 
-.scan-progress-card {
-  border: 1px solid #d9ecff;
-  background: #f4f9ff;
-  border-radius: 6px;
-  padding: 12px 16px;
-  margin-bottom: 16px;
-}
-
-.progress-top-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.progress-status-left,
-.progress-timing-right {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 13px;
-  color: #606266;
-}
-
-.progress-details-grid {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px 18px;
-  font-size: 12px;
-}
-
-.detail-pill {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
-
 .pill-label {
   color: #909399;
   flex-shrink: 0;
@@ -1342,14 +1407,6 @@ onBeforeUnmount(() => {
 
 .pill-value {
   color: #303133;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 520px;
-}
-
-.pill-value.muted {
-  color: #909399;
 }
 
 .danger-num {

@@ -97,8 +97,8 @@ export default {
   splitOverlimitNovel(id, payload) {
     return apiClient.post(`/novels/${id}/split-overlimit`, payload).then(res => res.data)
   },
-  batchAutoSplitOverlimit(payload) {
-    return apiClient.post('/novels/overlimit/batch-auto-split', payload).then(res => res.data)
+  batchAutoSplitOverlimit(payload, config = {}) {
+    return apiClient.post('/novels/overlimit/batch-auto-split', payload, config).then(res => res.data)
   },
   getNovelNamesList() {
     return apiClient.get('/novel/names').then(res => res.data)

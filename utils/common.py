@@ -797,6 +797,7 @@ def compute_novel_split_plan(
     max_paragraphs: int = 60,
     max_chars: Optional[int] = 2500,
     split_count: int = 2,
+    include_shift_preview: bool = True,
 ) -> dict:
     """计算超限章节的拆分方案及后续 ID 顺延映射（不修改数据库）。"""
     from bean.beans import Novel
@@ -848,23 +849,28 @@ def compute_novel_split_plan(
     chunk_names = _assign_split_chunk_names(novel.chapter_names, chunks, novel.id)
     delta = len(chunks) - 1
 
-    after_rows = list(
-        Novel.select(Novel.id, Novel.novel_name, Novel.chapter_names, Novel.current_state)
-        .where(Novel.id > novel.id)
-        .order_by(Novel.id.asc())
-    )
-    shifted_count = len(after_rows)
-    state3_after_count = sum(1 for r in after_rows if r.current_state == 3)
-    sample_shifts = [
-        {
-            "old_id": r.id,
-            "new_id": r.id + delta,
-            "novel_name": r.novel_name,
-            "chapter_names": r.chapter_names,
-            "current_state": r.current_state,
-        }
-        for r in after_rows[:5]
-    ]
+    if include_shift_preview:
+        after_rows = list(
+            Novel.select(Novel.id, Novel.novel_name, Novel.chapter_names, Novel.current_state)
+            .where(Novel.id > novel.id)
+            .order_by(Novel.id.asc())
+        )
+        shifted_count = len(after_rows)
+        state3_after_count = sum(1 for r in after_rows if r.current_state == 3)
+        sample_shifts = [
+            {
+                "old_id": r.id,
+                "new_id": r.id + delta,
+                "novel_name": r.novel_name,
+                "chapter_names": r.chapter_names,
+                "current_state": r.current_state,
+            }
+            for r in after_rows[:5]
+        ]
+    else:
+        shifted_count = 0
+        state3_after_count = 0
+        sample_shifts = []
 
     parts = []
     for idx, ch_lines in enumerate(chunks):
@@ -998,6 +1004,8 @@ def plan_batch_auto_split(
     char_limit: int = 5000,
     novel_name: Optional[str] = None,
     current_state: Optional[int] = 1,
+    initial_cumulative_delta: int = 0,
+    include_state3_count: bool = True,
 ) -> dict:
     """按一键规则（200-330拆2条，>330按165自动均衡）规划批量拆分及最终 ID 顺延预览。"""
     from bean.beans import Novel
@@ -1021,7 +1029,8 @@ def plan_batch_auto_split(
 
     eligible_items = []
     skipped_items = []
-    cumulative_delta = 0
+    cumulative_delta = int(initial_cumulative_delta or 0)
+    batch_shift_delta = 0
     total_new_parts = 0
 
     for n in candidates:
@@ -1046,7 +1055,7 @@ def plan_batch_auto_split(
             })
             continue
 
-        single_plan = compute_novel_split_plan(n, mode="auto_rule")
+        single_plan = compute_novel_split_plan(n, mode="auto_rule", include_shift_preview=False)
         final_start_id = n.id + cumulative_delta
         parts_preview = []
         for idx, p in enumerate(single_plan["parts"]):
@@ -1071,10 +1080,11 @@ def plan_batch_auto_split(
             "_raw_plan": single_plan,
         })
         cumulative_delta += single_plan["shift_delta"]
+        batch_shift_delta += single_plan["shift_delta"]
         total_new_parts += len(parts_preview)
 
     state3_after_count = 0
-    if eligible_items:
+    if include_state3_count and eligible_items:
         min_id = eligible_items[0]["original_id"]
         target_set = {it["original_id"] for it in eligible_items}
         state3_after_count = (
@@ -1084,9 +1094,11 @@ def plan_batch_auto_split(
         )
 
     return {
+        "scanned_count": len(candidates),
         "eligible_count": len(eligible_items),
         "skipped_count": len(skipped_items),
         "total_new_parts": total_new_parts,
+        "batch_shift_delta": batch_shift_delta,
         "total_shift_delta": cumulative_delta,
         "state3_after_count": state3_after_count,
         "eligible_items": eligible_items,

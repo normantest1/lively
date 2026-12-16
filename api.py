@@ -562,6 +562,8 @@ class BatchAutoSplitRequest(BaseModel):
     novel_name: Optional[str] = None
     current_state: Optional[int] = PydanticField(default=1, ge=1, le=3)
     all_states: bool = False
+    initial_cumulative_delta: int = 0
+    include_state3_count: bool = True
     dry_run: bool = False
 
 
@@ -620,6 +622,8 @@ def batch_auto_split_overlimit(request: BatchAutoSplitRequest):
                 char_limit=resolved_c_limit,
                 novel_name=novel_filter,
                 current_state=resolved_state,
+                initial_cumulative_delta=request.initial_cumulative_delta,
+                include_state3_count=request.include_state3_count,
             )
         else:
             if batch_generate_status.get("running"):
@@ -662,9 +666,11 @@ def batch_auto_split_overlimit(request: BatchAutoSplitRequest):
         for item in plan["eligible_items"]
     ]
     return {
+        "scanned_count": plan.get("scanned_count", len(public_eligible) + plan["skipped_count"]),
         "eligible_count": plan["eligible_count"],
         "skipped_count": plan["skipped_count"],
         "total_new_parts": plan["total_new_parts"],
+        "batch_shift_delta": plan.get("batch_shift_delta", plan["total_shift_delta"]),
         "total_shift_delta": plan["total_shift_delta"],
         "state3_after_count": plan["state3_after_count"],
         "eligible_items": public_eligible,
